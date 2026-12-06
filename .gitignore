@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Runtime / build artifacts
+cache/
+logs/
+.pytest_cache/
+
+# Locks and pid files
+*.lock
+*.pid

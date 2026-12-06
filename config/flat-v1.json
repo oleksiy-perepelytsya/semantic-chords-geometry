@@ -1,0 +1,64 @@
+{
+  "schema_version": "flat-v1",
+  "id_scheme": "mm-id-v1",
+  "mongo": {
+    "default_uri": "mongodb://localhost:27117/?directConnection=true",
+    "uri_env": "MODEL_MEMORY_MONGO_URI",
+    "default_database": "model_memory",
+    "database_env": "MODEL_MEMORY_DB",
+    "collections": {
+      "nodes": "bary_memory",
+      "attestations": "bary_attestations",
+      "meta": "bary_meta",
+      "quarantine": "bary_quarantine"
+    }
+  },
+  "normalization": {
+    "form": "NFKC",
+    "casefold": true,
+    "trim": true,
+    "collapse_whitespace": true
+  },
+  "embedding": {
+    "model": "qwen3-embedding:0.6b",
+    "d": 1024,
+    "centered": true
+  },
+  "embedding_io": {
+    "url": "http://127.0.0.1:11435",
+    "url_env": "MODEL_MEMORY_OLLAMA_URL",
+    "batch_size": 32,
+    "batch_size_env": "MODEL_MEMORY_EMBED_BATCH",
+    "num_thread": 4,
+    "num_thread_env": "MODEL_MEMORY_EMBED_THREADS",
+    "num_gpu": 999,
+    "timeout_seconds": 600,
+    "retries": 3,
+    "keep_alive": "6h",
+    "cache_path": "cache/term_embeddings.sqlite",
+    "cache_path_env": "MODEL_MEMORY_EMBED_CACHE"
+  },
+  "sketch": {
+    "kind": "tensor_sketch_3",
+    "m": 4096,
+    "seeds": [17, 29, 43]
+  },
+  "node_types": {
+    "term": 15,
+    "cm": 14,
+    "chord": 13,
+    "mb": [12, 1]
+  },
+  "vector_fields": {
+    "term": "vector",
+    "cm": "vector",
+    "chord": "sketch",
+    "mb": "sketch"
+  },
+  "source": {
+    "default_path": "/home/alex/Projects/bary-memory/candidates.jsonl",
+    "path_env": "MODEL_MEMORY_SOURCE",
+    "authored_path": "data/authored.jsonl",
+    "authored_path_env": "MODEL_MEMORY_AUTHORED"
+  }
+}

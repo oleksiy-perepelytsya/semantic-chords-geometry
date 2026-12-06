@@ -1,0 +1,4 @@
+pymongo>=4.16
+numpy>=2.0
+mcp>=1.30
+uvicorn>=0.30
