@@ -157,8 +157,41 @@ class OllamaEmbedder:
         return out
 
 
+def resolve_model_fingerprint(
+    base_url: str, model: str, *, timeout: float = 10.0
+) -> str | None:
+    """Resolve the model artifact digest through the Ollama tags endpoint.
+
+    An alias can be re-pointed at different weights, so a cache must bind to
+    the resolved digest rather than the name.  Returns ``None`` when the
+    endpoint is unreachable or the model is absent.
+    """
+    base = base_url.rstrip("/")
+    if base.endswith("/api/embed"):
+        base = base[: -len("/api/embed")]
+    url = base + "/api/tags"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as response:
+            payload = json.loads(response.read())
+    except (urllib.error.URLError, OSError, TimeoutError, json.JSONDecodeError):
+        return None
+    for item in payload.get("models", []):
+        if item.get("name") == model or item.get("model") == model:
+            digest = item.get("digest")
+            if isinstance(digest, str) and digest:
+                return "sha256:" + digest
+    return None
+
+
 class EmbeddingCache:
-    """SQLite cache keyed by ``sha256(model + "\0" + norm)``."""
+    """SQLite cache keyed by ``sha256(model + "\0" + norm)``.
+
+    When ``model_fingerprint`` is supplied, reads and writes are additionally
+    scoped to that resolved digest.  ``adopt_existing`` stamps rows written
+    under the alias before fingerprinting (the caller must have verified the
+    alias still resolves to that digest), so an existing cache is reused rather
+    than re-embedded.
+    """
 
     def __init__(
         self,
@@ -167,12 +200,17 @@ class EmbeddingCache:
         model: str,
         dim: int,
         read_only: bool = False,
+        model_fingerprint: str | None = None,
+        adopt_existing: bool = False,
     ) -> None:
         self.path = Path(path)
         self.model = model
         self.dim = dim
         self.read_only = read_only
+        self.model_fingerprint = model_fingerprint
+        self.adopted = 0
         self.connection: sqlite3.Connection | None = None
+        self._has_fingerprint = False
 
         if read_only and not self.path.exists():
             return
@@ -189,14 +227,46 @@ class EmbeddingCache:
                   model       TEXT NOT NULL,
                   dim         INTEGER NOT NULL,
                   vector      BLOB NOT NULL,
-                  updated_at  TEXT NOT NULL
+                  updated_at  TEXT NOT NULL,
+                  fingerprint TEXT
                 )
                 """
             )
             self.connection.commit()
+            if not self._column_exists("fingerprint"):
+                self.connection.execute(
+                    "ALTER TABLE term_vectors ADD COLUMN fingerprint TEXT"
+                )
+                self.connection.commit()
+            self._has_fingerprint = True
+            if model_fingerprint and adopt_existing:
+                cursor = self.connection.execute(
+                    """
+                    UPDATE term_vectors SET fingerprint = ?
+                    WHERE model = ? AND dim = ?
+                      AND (fingerprint IS NULL OR fingerprint = '')
+                    """,
+                    (model_fingerprint, model, dim),
+                )
+                self.connection.commit()
+                self.adopted = max(int(cursor.rowcount or 0), 0)
         else:
             uri = f"file:{self.path.as_posix()}?mode=ro"
             self.connection = sqlite3.connect(uri, uri=True)
+            self._has_fingerprint = self._column_exists("fingerprint")
+
+    def _column_exists(self, name: str) -> bool:
+        if self.connection is None:
+            return False
+        rows = self.connection.execute(
+            "PRAGMA table_info(term_vectors)"
+        ).fetchall()
+        return any(row[1] == name for row in rows)
+
+    def _fingerprint_filter(self) -> tuple[str, list[str]]:
+        if self.model_fingerprint and self._has_fingerprint:
+            return " AND fingerprint = ?", [self.model_fingerprint]
+        return "", []
 
     def _key(self, norm: str) -> str:
         return hashlib.sha256(
@@ -211,13 +281,15 @@ class EmbeddingCache:
         key_to_norm = dict(zip(keys, wanted, strict=True))
         found: dict[str, np.ndarray] = {}
         chunk_size = 400
+        fp_sql, fp_params = self._fingerprint_filter()
         for start in range(0, len(keys), chunk_size):
             chunk = keys[start : start + chunk_size]
             placeholders = ",".join("?" for _ in chunk)
             rows = self.connection.execute(
                 f"SELECT key, vector FROM term_vectors "
-                f"WHERE key IN ({placeholders}) AND model = ? AND dim = ?",
-                (*chunk, self.model, self.dim),
+                f"WHERE key IN ({placeholders}) AND model = ? AND dim = ?"
+                f"{fp_sql}",
+                (*chunk, self.model, self.dim, *fp_params),
             ).fetchall()
             for key, blob in rows:
                 norm = key_to_norm.get(key)
@@ -249,18 +321,20 @@ class EmbeddingCache:
                     self.dim,
                     arr.tobytes(),
                     now,
+                    self.model_fingerprint,
                 )
             )
         self.connection.executemany(
             """
-            INSERT INTO term_vectors(key, norm, model, dim, vector, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO term_vectors(key, norm, model, dim, vector, updated_at, fingerprint)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(key) DO UPDATE SET
               norm = excluded.norm,
               model = excluded.model,
               dim = excluded.dim,
               vector = excluded.vector,
-              updated_at = excluded.updated_at
+              updated_at = excluded.updated_at,
+              fingerprint = excluded.fingerprint
             """,
             rows,
         )
@@ -269,9 +343,11 @@ class EmbeddingCache:
     def count(self) -> int:
         if self.connection is None:
             return 0
+        fp_sql, fp_params = self._fingerprint_filter()
         row = self.connection.execute(
-            "SELECT COUNT(*) FROM term_vectors WHERE model = ? AND dim = ?",
-            (self.model, self.dim),
+            f"SELECT COUNT(*) FROM term_vectors WHERE model = ? AND dim = ?"
+            f"{fp_sql}",
+            (self.model, self.dim, *fp_params),
         ).fetchone()
         return int(row[0])
 

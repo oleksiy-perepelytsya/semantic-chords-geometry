@@ -14,6 +14,13 @@ from mm.authoring import (
 from mm.config import load_config
 from mm.ids import attestation_id, chord_id, cm_id, term_id
 from mm.ingest import iter_scan, scan_sources
+from mm.writer import (
+    BuildUnavailableError,
+    _flock_gate,
+    _open_lock,
+    _release,
+    gate_lock_path,
+)
 
 
 def valid_line(**overrides) -> str:
@@ -130,6 +137,21 @@ class AppendAuthoredRowTests(unittest.TestCase):
             third = append_authored_row(config, other)
             self.assertFalse(third["duplicate"])
             self.assertEqual(third["line"], 2)
+
+    def test_append_refused_while_maintenance_holds_the_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._config(tmp)
+            row = build_authored_row(
+                cm1_terms=["a"], bridge_terms=["b"], cm2_terms=["c"],
+                author="m",
+            )
+            handle = _open_lock(gate_lock_path(config))
+            try:
+                _flock_gate(handle, exclusive=True, timeout=0.0)
+                with self.assertRaises(BuildUnavailableError):
+                    append_authored_row(config, row)
+            finally:
+                _release(handle)
 
     def test_theory_of_mind_distinguishes_rows_and_survives_append(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

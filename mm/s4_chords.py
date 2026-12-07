@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterable, TextIO
 
 import numpy as np
-from pymongo import ReplaceOne, UpdateOne
+from pymongo import UpdateOne
 from pymongo.errors import PyMongoError
 
 from mm.config import Config, load_config
@@ -28,6 +28,7 @@ from mm.vectors import (
     pack_vec,
     unpack_vec,
 )
+from mm.writer import writer_session
 
 BUILD_ID = "build"
 CHORD_BATCH_SIZE = 500
@@ -139,6 +140,8 @@ def attestation_document(
     row = spec.row
     return {
         "_id": spec.att_id,
+        "object_id": spec.chord,
+        "object_type": "chord",
         "chord": spec.chord,
         "file_sha": file_sha,
         "source_line": row.source_line,
@@ -297,12 +300,12 @@ def run_s4(
             and stage.get("d") == dim
             and stage.get("chords") == len(chords)
             and stage.get("attestations") == len(attestations)
-            and counts.get("chords") == len(chords)
-            and counts.get("attestations") == len(attestations)
-            and chord_docs == len(chords)
-            and attestation_docs == len(attestations)
-            and n_attest_total == len(attestations)
-            and chords_with_attestations == len(chords)
+            and counts.get("chords") == chord_docs
+            and counts.get("attestations") == attestation_docs
+            and chord_docs >= len(chords)
+            and attestation_docs >= len(attestations)
+            and n_attest_total >= len(attestations)
+            and chords_with_attestations >= len(chords)
         )
 
         if dry_run:
@@ -370,19 +373,36 @@ def run_s4(
         sketcher = Sketch3(dim, m, seeds)
         tom_by_chord = theory_of_mind_by_chord(attestations)
         written_chords = 0
-        ops: list[ReplaceOne] = []
+        ops: list[UpdateOne] = []
         for cid, spec in chords.items():
-            sketch = l2_normalise(
-                sketcher(
-                    cm_vectors[spec.cm1],
-                    cm_vectors[spec.bridge],
-                    cm_vectors[spec.cm2],
-                )
+            raw = sketcher(
+                cm_vectors[spec.cm1],
+                cm_vectors[spec.bridge],
+                cm_vectors[spec.cm2],
             )
+            sketch = l2_normalise(raw)
             ops.append(
-                ReplaceOne(
+                UpdateOne(
                     {"_id": cid},
-                    chord_document(cid, spec, sketch, tom_by_chord.get(cid, ())),
+                    {
+                        "$set": {
+                            "sketch": pack_vec(sketch),
+                            "theory_of_mind": sorted(
+                                set(tom_by_chord.get(cid, ()))
+                            ),
+                        },
+                        "$setOnInsert": {
+                            "node_type": "chord",
+                            "level": 13,
+                            "cm1": spec.cm1,
+                            "bridge": spec.bridge,
+                            "cm2": spec.cm2,
+                            "tension": {
+                                "cm1": spec.tension["cm1"],
+                                "cm2": spec.tension["cm2"],
+                            },
+                        },
+                    },
                     upsert=True,
                 )
             )
@@ -406,12 +426,10 @@ def run_s4(
         written_attestations = 0
         ops = []
         for spec in attestations:
+            doc = attestation_document(spec, spec.row.file_sha)
+            att_id = doc.pop("_id")
             ops.append(
-                ReplaceOne(
-                    {"_id": spec.att_id},
-                    attestation_document(spec, spec.row.file_sha),
-                    upsert=True,
-                )
+                UpdateOne({"_id": att_id}, {"$set": doc}, upsert=True)
             )
             if len(ops) >= ATTESTATION_BATCH_SIZE:
                 batch = ops
@@ -434,27 +452,8 @@ def run_s4(
             written_attestations += len(batch)
             ops = []
 
-        current_att_ids = {spec.att_id for spec in attestations}
-        existing_att_ids = set(
-            retry_mongo(
-                lambda: scan_ids(attestations_coll),
-                label="S4 attestation id scan",
-            )
-        )
-        stale_att_ids = sorted(existing_att_ids - current_att_ids)
-        for chunk in _chunks(stale_att_ids, DELETE_BATCH_SIZE):
-            attestations_coll.delete_many({"_id": {"$in": chunk}})
-
-        current_chord_ids = set(chords)
-        existing_chord_ids = set(
-            retry_mongo(
-                lambda: scan_ids(nodes, {"node_type": "chord"}),
-                label="S4 chord id scan",
-            )
-        )
-        stale_chord_ids = sorted(existing_chord_ids - current_chord_ids)
-        for chunk in _chunks(stale_chord_ids, DELETE_BATCH_SIZE):
-            nodes.delete_many({"_id": {"$in": chunk}})
+        # Retention: source omission is not deletion.  Attestations and chords
+        # from earlier snapshots stay until an explicit graph-aware GC.
 
         counts_by_chord = {
             doc["_id"]: int(doc["n"])
@@ -487,16 +486,17 @@ def run_s4(
 
         final_chord_count = nodes.count_documents({"node_type": "chord"})
         final_attestation_count = attestations_coll.count_documents({})
-        if final_chord_count != len(chords):
+        if final_chord_count < len(chords):
             raise RuntimeError(
-                f"chord document count {final_chord_count} != expected {len(chords)}"
+                f"retained chord count {final_chord_count} < source chords "
+                f"{len(chords)}"
             )
-        if final_attestation_count != len(attestations):
+        if final_attestation_count < len(attestations):
             raise RuntimeError(
-                f"attestation count {final_attestation_count} != "
-                f"expected {len(attestations)}"
+                f"retained attestation count {final_attestation_count} < "
+                f"source attestations {len(attestations)}"
             )
-        if sum(counts_by_chord.values()) != len(attestations):
+        if sum(counts_by_chord.values()) != final_attestation_count:
             raise RuntimeError("n_attest total does not match attestation count")
 
         duration_ms = round((time.perf_counter() - started) * 1000, 1)
@@ -507,17 +507,19 @@ def run_s4(
                 "$set": {
                     "status": "s4_done",
                     "updated_at": finished,
-                    "counts.chords": len(chords),
-                    "counts.attestations": len(attestations),
+                    "counts.chords": final_chord_count,
+                    "counts.attestations": final_attestation_count,
                     "stages.s4": {
                         "status": "done",
                         "at": finished,
                         "file_sha": scan.snapshot_sha,
                         "model": model,
                         "d": dim,
-                        "chords": len(chords),
+                        "chords": final_chord_count,
+                        "source_chords": len(chords),
                         "structures": structures,
-                        "attestations": len(attestations),
+                        "attestations": final_attestation_count,
+                        "source_attestations": len(attestations),
                         "duration_ms": duration_ms,
                     },
                 }
@@ -533,12 +535,14 @@ def run_s4(
             "model": model,
             "dim": dim,
             "chords": len(chords),
+            "retained_chords": final_chord_count,
+            "source_chords": len(chords),
             "structures": structures,
             "attestations": len(attestations),
+            "retained_attestations": final_attestation_count,
+            "source_attestations": len(attestations),
             "written_chords": written_chords,
             "written_attestations": written_attestations,
-            "deleted_stale_chords": len(stale_chord_ids),
-            "deleted_stale_attestations": len(stale_att_ids),
             "duration_ms": duration_ms,
         }
     finally:
@@ -576,7 +580,8 @@ def main(argv: list[str] | None = None) -> int:
             source_path=args.source,
             authored_path=args.authored,
         )
-        result = run_s4(config, dry_run=args.dry_run, force=args.force)
+        with writer_session(config, operation="s4", dry_run=args.dry_run):
+            result = run_s4(config, dry_run=args.dry_run, force=args.force)
     except (ValueError, RuntimeError, FileNotFoundError, PyMongoError) as exc:
         print(f"S4 failed: {exc}", file=sys.stderr)
         return 1

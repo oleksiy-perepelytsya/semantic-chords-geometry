@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from typing import Any, TextIO
 
 import numpy as np
-from pymongo import ReplaceOne
+from pymongo import UpdateOne
 from pymongo.errors import PyMongoError
 
 from mm.config import Config, load_config
@@ -20,6 +20,7 @@ from mm.ids import cm_id, term_id
 from mm.ingest import SourceScan, iter_scan, scan_sources
 from mm.s2_terms import s2_is_running
 from mm.vectors import VECTOR_SUBTYPE, l2_normalise, pack_vec, unpack_vec
+from mm.writer import writer_session
 
 BUILD_ID = "build"
 WRITE_BATCH_SIZE = 500
@@ -194,8 +195,8 @@ def run_s3(
             and stage.get("model") == model
             and stage.get("d") == dim
             and stage.get("cms") == len(cms)
-            and counts.get("cms") == len(cms)
-            and cm_docs == len(cms)
+            and counts.get("cms") == cm_docs
+            and cm_docs >= len(cms)
         )
         if dry_run:
             result: dict[str, Any] = {
@@ -254,15 +255,25 @@ def run_s3(
         )
 
         written = 0
-        ops: list[ReplaceOne] = []
+        ops: list[UpdateOne] = []
         for cid, norm_terms in cms.items():
             ids = [term_id(term) for term in norm_terms]
             stack = np.stack([vectors[tid] for tid in ids])
             cm_vector = centroid(list(stack))
             ops.append(
-                ReplaceOne(
+                UpdateOne(
                     {"_id": cid},
-                    cm_document(cid, ids, cm_vector),
+                    {
+                        "$set": {
+                            "terms": sorted(ids),
+                            "vector": pack_vec(cm_vector),
+                        },
+                        "$setOnInsert": {
+                            "node_type": "cm",
+                            "level": 14,
+                            "ns": "authored",
+                        },
+                    },
                     upsert=True,
                 )
             )
@@ -283,21 +294,10 @@ def run_s3(
             written += len(batch)
             ops = []
 
-        current_ids = set(cms)
-        existing_ids = set(
-            retry_mongo(
-                lambda: scan_ids(nodes, {"node_type": "cm"}),
-                label="S3 CM id scan",
-            )
-        )
-        stale_ids = sorted(existing_ids - current_ids)
-        for chunk in _chunks(stale_ids, DELETE_BATCH_SIZE):
-            nodes.delete_many({"_id": {"$in": chunk}})
-
         final_count = nodes.count_documents({"node_type": "cm"})
-        if final_count != len(cms):
+        if final_count < len(cms):
             raise RuntimeError(
-                f"CM document count {final_count} != expected {len(cms)}"
+                f"retained CM count {final_count} < source cms {len(cms)}"
             )
 
         duration_ms = round((time.perf_counter() - started) * 1000, 1)
@@ -308,14 +308,15 @@ def run_s3(
                 "$set": {
                     "status": "s3_done",
                     "updated_at": finished,
-                    "counts.cms": len(cms),
+                    "counts.cms": final_count,
                     "stages.s3": {
                         "status": "done",
                         "at": finished,
                         "file_sha": scan.snapshot_sha,
                         "model": model,
                         "d": dim,
-                        "cms": len(cms),
+                        "cms": final_count,
+                        "source_cms": len(cms),
                         "terms": len(needed_terms),
                         "duration_ms": duration_ms,
                     },
@@ -337,9 +338,10 @@ def run_s3(
             "model": model,
             "dim": dim,
             "cms": len(cms),
+            "retained_cms": final_count,
+            "source_cms": len(cms),
             "terms_needed": len(needed_terms),
             "written": written,
-            "deleted_stale": len(stale_ids),
             "duration_ms": duration_ms,
         }
     finally:
@@ -377,7 +379,8 @@ def main(argv: list[str] | None = None) -> int:
             source_path=args.source,
             authored_path=args.authored,
         )
-        result = run_s3(config, dry_run=args.dry_run, force=args.force)
+        with writer_session(config, operation="s3", dry_run=args.dry_run):
+            result = run_s3(config, dry_run=args.dry_run, force=args.force)
     except (ValueError, RuntimeError, FileNotFoundError, PyMongoError) as exc:
         print(f"S3 failed: {exc}", file=sys.stderr)
         return 1

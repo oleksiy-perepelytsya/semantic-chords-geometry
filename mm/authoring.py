@@ -19,6 +19,7 @@ from typing import Any
 from mm.config import Config
 from mm.ids import chord_id, cm_id, term_id
 from mm.ingest import NormalizedRow, parse_line
+from mm.writer import ServingGate
 
 AUTHORED_AT_KEY = "_authored_at"
 
@@ -180,22 +181,23 @@ def append_authored_row(
     line = json.dumps(row, ensure_ascii=False)
     lock_path = path.with_name(path.name + ".lock")
 
-    with lock_path.open("a+") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        try:
-            duplicate = _identity(row) in _existing_identities(path)
-            if not duplicate:
-                with path.open("a", encoding="utf-8") as handle:
-                    handle.write(line + "\n")
-                    handle.flush()
-                    os.fsync(handle.fileno())
-            line_number = sum(
-                1
-                for raw in path.read_text(encoding="utf-8").splitlines()
-                if raw.strip()
-            )
-        finally:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+    with ServingGate(config).request():
+        with lock_path.open("a+") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                duplicate = _identity(row) in _existing_identities(path)
+                if not duplicate:
+                    with path.open("a", encoding="utf-8") as handle:
+                        handle.write(line + "\n")
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                line_number = sum(
+                    1
+                    for raw in path.read_text(encoding="utf-8").splitlines()
+                    if raw.strip()
+                )
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
     return {
         "authored_path": str(path),

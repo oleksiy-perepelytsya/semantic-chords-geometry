@@ -59,3 +59,53 @@ def l2_normalise(vector: np.ndarray) -> np.ndarray:
     if not np.isfinite(norm) or norm == 0.0:
         raise ValueError("cannot normalise a zero or non-finite vector")
     return (arr / norm).astype(_DTYPE, copy=False)
+
+
+#: Minimum norm accepted before a vector is treated as degenerate (plan §5.2).
+NORM_FLOOR = 1e-12
+
+
+def norm_f64(vector: np.ndarray) -> float:
+    """L2 norm with a float64 reduction, independent of the input dtype."""
+    return float(np.linalg.norm(np.asarray(vector, dtype=np.float64)))
+
+
+def raw_norm_unit(
+    raw: np.ndarray,
+    *,
+    floor: float = NORM_FLOOR,
+    nonfinite_reason: str = "nonfinite_sketch",
+    zero_reason: str = "zero_sketch_norm",
+) -> tuple[np.ndarray, float, np.ndarray | None, str]:
+    """Split a raw vector into stored raw, float64 norm, and float32 unit.
+
+    Returns ``(raw_f32, norm, unit_or_None, reason)``.  ``reason`` is empty when
+    a unit vector was produced; otherwise it names the vector-status reason and
+    no unit is returned.  A degenerate vector is never divided through and no
+    zero vector is fabricated.
+    """
+    arr = np.asarray(raw, dtype=_DTYPE)
+    if not np.isfinite(arr).all():
+        return arr, float("nan"), None, nonfinite_reason
+    norm = norm_f64(arr)
+    if not np.isfinite(norm) or norm < float(floor):
+        return arr, norm, None, zero_reason
+    unit = (arr / np.float32(norm)).astype(_DTYPE, copy=False)
+    return arr, norm, unit, ""
+
+
+def unit_with_reason(
+    raw: np.ndarray,
+    *,
+    floor: float = NORM_FLOOR,
+    nonfinite_reason: str = "nonfinite_embedding",
+    zero_reason: str = "zero_norm",
+) -> tuple[np.ndarray | None, str]:
+    """Return ``(unit_or_None, reason)`` for a vector that needs normalising."""
+    _raw, _norm, unit, reason = raw_norm_unit(
+        raw,
+        floor=floor,
+        nonfinite_reason=nonfinite_reason,
+        zero_reason=zero_reason,
+    )
+    return unit, reason

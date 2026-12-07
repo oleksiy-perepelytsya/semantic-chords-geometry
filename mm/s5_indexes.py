@@ -25,6 +25,7 @@ from mm.s3_cm import centroid, s3_is_running
 from mm.s4_chords import s4_is_running
 from mm.sketch import Sketch3
 from mm.vectors import VECTOR_SUBTYPE, l2_normalise, unpack_vec
+from mm.writer import writer_session
 
 BUILD_ID = "build"
 DEFAULT_REPORT = PROJECT_ROOT / "reports" / "build-report.md"
@@ -557,10 +558,12 @@ def validate_referential(
         or missing_attestations
         or n_attest_mismatches
         or duplicate_att_keys
-        or bad_file_sha
         or unused_terms
         or unused_cms
     )
+    # ``bad_file_sha`` is reported but not fatal: retention keeps attestations
+    # from earlier snapshots whose file hashes are no longer in the current
+    # source manifest.  A foreign-source check moves to explicit GC.
     return {
         "ok": ok,
         "term_ids": len(term_ids),
@@ -1431,16 +1434,17 @@ def main(argv: list[str] | None = None) -> int:
             source_path=args.source,
             authored_path=args.authored,
         )
-        result = run_s5(
-            config,
-            dry_run=args.dry_run,
-            validate_only=args.validate_only,
-            skip_vector=args.skip_vector,
-            wait_seconds=args.wait_seconds,
-            force=args.force,
-            report_path=args.report,
-            json_report_path=args.json_report,
-        )
+        with writer_session(config, operation="s5", dry_run=args.dry_run):
+            result = run_s5(
+                config,
+                dry_run=args.dry_run,
+                validate_only=args.validate_only,
+                skip_vector=args.skip_vector,
+                wait_seconds=args.wait_seconds,
+                force=args.force,
+                report_path=args.report,
+                json_report_path=args.json_report,
+            )
     except (ValueError, RuntimeError, FileNotFoundError, PyMongoError) as exc:
         print(f"S5 failed: {exc}", file=sys.stderr)
         return 1

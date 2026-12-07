@@ -12,6 +12,7 @@ from pymongo.errors import PyMongoError
 
 from mm.config import Config, load_config
 from mm.db import BUILD_TIMEOUT_MS, connect, ensure_collections
+from mm.writer import writer_session
 
 BUILD_ID = "build"
 ZERO_COUNTS = {
@@ -21,6 +22,7 @@ ZERO_COUNTS = {
     "terms": 0,
     "cms": 0,
     "chords": 0,
+    "meta_chords": 0,
     "attestations": 0,
 }
 
@@ -30,7 +32,7 @@ def _utcnow() -> datetime:
 
 
 def build_document(config: Config, now: datetime) -> dict[str, Any]:
-    return {
+    doc = {
         "_id": BUILD_ID,
         "schema_version": config.schema_version,
         "id_scheme": config.id_scheme,
@@ -58,6 +60,28 @@ def build_document(config: Config, now: datetime) -> dict[str, Any]:
         "vector_fields": config.vector_fields,
         "counts": dict(ZERO_COUNTS),
     }
+    if config.is_v2:
+        doc.update(
+            {
+                "structural_meta_version": config.structural_meta_version,
+                "embedding_dimensions": config.embedding_dimensions,
+                "incremental_centering": config.incremental_centering,
+                "cm_weighting": config.cm_weighting,
+                "base_sketch": config.base_sketch,
+                "meta_sketch": config.meta_sketch,
+                "base_tension_sketch": config.base_tension_sketch,
+                "meta_tension_sketch": config.meta_tension_sketch,
+                "tension_basis": config.tension_basis,
+                "norm_floor": config.norm_floor,
+                "meta_max_depth": config.meta_max_depth,
+                "tension_similarity": config.tension_similarity,
+                "score_version": config.score_version,
+                "role_weights": list(config.role_weights),
+                "search_config_sha": config.search_config_sha(),
+                "profile_fingerprints": config.profile_fingerprints(),
+            }
+        )
+    return doc
 
 
 def write_build_meta(
@@ -109,7 +133,15 @@ def write_build_meta(
                     f"({existing.get('config_sha')!r} != {config.config_sha!r}). "
                     "Use --force to replace it, or use a fresh database."
                 )
-            meta.replace_one({"_id": BUILD_ID}, build_doc, upsert=True)
+            # A forced config replacement must not drop the writer fence state.
+            preserved = {
+                key: value
+                for key, value in existing.items()
+                if key.startswith("write_") or key in {"generation", "ann_ready"}
+            }
+            meta.replace_one(
+                {"_id": BUILD_ID}, {**build_doc, **preserved}, upsert=True
+            )
             meta_state = "replaced"
         elif existing:
             meta.update_one(
@@ -188,7 +220,10 @@ def main(argv: list[str] | None = None) -> int:
             database=args.database,
             source_path=args.source,
         )
-        result = write_build_meta(config, force=args.force, dry_run=args.dry_run)
+        with writer_session(config, operation="s0", dry_run=args.dry_run):
+            result = write_build_meta(
+                config, force=args.force, dry_run=args.dry_run
+            )
     except (ValueError, RuntimeError, PyMongoError) as exc:
         print(f"S0 failed: {exc}", file=sys.stderr)
         return 1

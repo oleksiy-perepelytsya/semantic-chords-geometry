@@ -11,15 +11,21 @@ from datetime import datetime, timezone
 from typing import Any, TextIO
 
 import numpy as np
-from pymongo import ReplaceOne
+from pymongo import UpdateOne
 from pymongo.errors import PyMongoError
 
 from mm.config import Config, load_config
 from mm.db import BUILD_TIMEOUT_MS, connect, retry_mongo, scan_ids
-from mm.embed import Embedder, EmbeddingCache, OllamaEmbedder
+from mm.embed import (
+    Embedder,
+    EmbeddingCache,
+    OllamaEmbedder,
+    resolve_model_fingerprint,
+)
 from mm.ids import term_id
 from mm.ingest import SourceScan, iter_scan, scan_sources
-from mm.vectors import l2_normalise, pack_vec, vector_sha
+from mm.vectors import l2_normalise, pack_vec, unpack_vec, vector_sha
+from mm.writer import writer_session
 
 BUILD_ID = "build"
 PROGRESS_EVERY_BATCHES = 5
@@ -59,12 +65,24 @@ def _term_document(norm: str, vector: np.ndarray) -> dict[str, Any]:
     }
 
 
-def _cache_for(config: Config, *, read_only: bool) -> EmbeddingCache:
+def _cache_for(
+    config: Config, *, read_only: bool, fingerprint: str | None = None
+) -> EmbeddingCache:
     return EmbeddingCache(
         config.embedding_cache_path,
         model=str(config.embedding["model"]),
         dim=int(config.embedding["d"]),
         read_only=read_only,
+        model_fingerprint=fingerprint,
+        adopt_existing=not read_only,
+    )
+
+
+def _model_fingerprint(config: Config) -> str | None:
+    if config.model_fingerprint:
+        return config.model_fingerprint
+    return resolve_model_fingerprint(
+        str(config.embedding_io["url"]), str(config.embedding["model"])
     )
 
 
@@ -164,6 +182,7 @@ def run_s2(
     *,
     dry_run: bool = False,
     force: bool = False,
+    recenter: bool = False,
     embedder: Embedder | None = None,
     scan: SourceScan | None = None,
 ) -> dict[str, Any]:
@@ -171,13 +190,19 @@ def run_s2(
     started = time.perf_counter()
     model = str(config.embedding["model"])
     dim = int(config.embedding["d"])
+    fingerprint = _model_fingerprint(config)
+    if fingerprint is None and config.is_v2:
+        raise RuntimeError(
+            "could not resolve the embedding model fingerprint; an alias alone "
+            "is not sufficient for an mm-v2 build"
+        )
     scan = scan if scan is not None else scan_sources(config.source_paths)
     terms = collect_terms(scan)
     if not terms:
         raise ValueError(f"source has no terms: {config.source_path}")
 
     if dry_run:
-        cache = _cache_for(config, read_only=True)
+        cache = _cache_for(config, read_only=True, fingerprint=fingerprint)
         try:
             cached = cache.get_many(terms)
             return {
@@ -186,6 +211,7 @@ def run_s2(
                 "source_path": str(scan.source.path),
                 "file_sha": scan.snapshot_sha,
                 "model": model,
+                "fingerprint": fingerprint,
                 "dim": dim,
                 "terms": len(terms),
                 "cache_path": str(config.embedding_cache_path),
@@ -212,9 +238,28 @@ def run_s2(
         if existing_meta is None:
             raise RuntimeError("bary_meta build document missing; run S0 first")
 
-        cache = _cache_for(config, read_only=False)
+        cache = _cache_for(
+            config, read_only=False, fingerprint=fingerprint
+        )
         if embedder is None:
             embedder = _embedder_for(config)
+
+        # Retention: source omission is not deletion.  The active mu is frozen
+        # for incremental additions; only an explicit recenter (or a first
+        # build) recomputes it, and then over every retained term.
+        retained_terms = {
+            doc["norm"]
+            for doc in nodes.find({"node_type": "term"}, {"norm": 1})
+            if doc.get("norm")
+        }
+        embedding_meta = existing_meta.get("embedding") or {}
+        active_mu = None
+        if embedding_meta.get("mu") is not None:
+            active_mu = unpack_vec(embedding_meta["mu"], dim)
+        do_recenter = recenter or active_mu is None
+        target_terms = sorted(
+            set(terms) | (retained_terms if do_recenter else set())
+        )
 
         vectors = cache.get_many(terms)
         missing = [term for term in terms if term not in vectors]
@@ -223,14 +268,16 @@ def run_s2(
         term_docs = nodes.count_documents({"node_type": "term"})
         already_current = (
             not force
+            and not do_recenter
             and not missing
             and stage.get("status") == "done"
             and stage.get("file_sha") == scan.snapshot_sha
             and stage.get("model") == model
+            and stage.get("fingerprint") == fingerprint
             and stage.get("d") == dim
             and stage.get("terms") == len(terms)
-            and counts.get("terms") == len(terms)
-            and term_docs == len(terms)
+            and term_docs >= len(terms)
+            and counts.get("terms") == term_docs
         )
         if already_current:
             meta.update_one(
@@ -284,26 +331,37 @@ def run_s2(
         )
 
         vectors, cached_count, embedded_count = _load_vectors(
-            terms,
+            target_terms,
             cache,
             embedder,
             batch_size=int(config.embedding_io["batch_size"]),
         )
 
-        mu = np.zeros(dim, dtype=np.float64)
-        for term in terms:
-            mu += vectors[term]
-        mu = (mu / len(terms)).astype(np.float32)
+        if do_recenter:
+            mu = np.zeros(dim, dtype=np.float64)
+            for term in target_terms:
+                mu += vectors[term]
+            mu = (mu / len(target_terms)).astype(np.float32)
+        else:
+            assert active_mu is not None
+            mu = active_mu
         mu_sha = vector_sha(mu)
 
         written = 0
-        ops: list[ReplaceOne] = []
-        for term in terms:
+        ops: list[UpdateOne] = []
+        for term in target_terms:
             centred = l2_normalise(vectors[term] - mu)
             ops.append(
-                ReplaceOne(
+                UpdateOne(
                     {"_id": term_id(term)},
-                    _term_document(term, centred),
+                    {
+                        "$set": {"vector": pack_vec(centred), "norm": term},
+                        "$setOnInsert": {
+                            "node_type": "term",
+                            "level": 15,
+                            "text": term,
+                        },
+                    },
                     upsert=True,
                 )
             )
@@ -324,21 +382,10 @@ def run_s2(
             written += len(batch)
             ops = []
 
-        current_ids = {term_id(term) for term in terms}
-        existing_ids = set(
-            retry_mongo(
-                lambda: scan_ids(nodes, {"node_type": "term"}),
-                label="S2 term id scan",
-            )
-        )
-        stale_ids = sorted(existing_ids - current_ids)
-        for chunk in _chunks(stale_ids, DELETE_BATCH_SIZE):
-            nodes.delete_many({"_id": {"$in": chunk}})
-
         final_count = nodes.count_documents({"node_type": "term"})
-        if final_count != len(terms):
+        if final_count < len(terms):
             raise RuntimeError(
-                f"term document count {final_count} != expected {len(terms)}"
+                f"retained term count {final_count} < source terms {len(terms)}"
             )
 
         duration_ms = round((time.perf_counter() - started) * 1000, 1)
@@ -349,8 +396,12 @@ def run_s2(
             "file_sha": scan.snapshot_sha,
             "model": model,
             "d": dim,
-            "terms": len(terms),
+            "terms": final_count,
+            "source_terms": len(terms),
+            "recentered": do_recenter,
             "mu_sha": mu_sha,
+            "fingerprint": fingerprint,
+            "cache_adopted": cache.adopted,
             "cached": cached_count,
             "embedded": embedded_count,
             "cache_path": str(config.embedding_cache_path),
@@ -367,10 +418,13 @@ def run_s2(
                 "$set": {
                     "status": "s2_done",
                     "updated_at": finished,
-                    "counts.terms": len(terms),
+                    "counts.terms": final_count,
                     "embedding.mu": pack_vec(mu),
                     "embedding.mu_sha": mu_sha,
-                    "embedding.term_count": len(terms),
+                    "embedding.fingerprint": fingerprint,
+                    "embedding.dimensions": dim,
+                    "embedding.cache_adopted": cache.adopted,
+                    "embedding.term_count": final_count,
                     "stages.s2": stage_doc,
                     "stages.s3": {
                         "status": "stale",
@@ -393,12 +447,16 @@ def run_s2(
             "source_path": str(scan.source.path),
             "file_sha": scan.snapshot_sha,
             "model": model,
+            "fingerprint": fingerprint,
             "dim": dim,
             "terms": len(terms),
+            "retained_terms": final_count,
+            "source_terms": len(terms),
+            "recentered": do_recenter,
             "cached": cached_count,
+            "cache_adopted": cache.adopted,
             "embedded": embedded_count,
             "written": written,
-            "deleted_stale": len(stale_ids),
             "mu_sha": mu_sha,
             "cache_path": str(config.embedding_cache_path),
             "cache_rows": cache.count(),
@@ -433,6 +491,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Rebuild term nodes even if the source and cache are current.",
     )
+    parser.add_argument(
+        "--recenter",
+        action="store_true",
+        help="Recompute mu over every retained term and re-center them.",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -443,7 +506,13 @@ def main(argv: list[str] | None = None) -> int:
             source_path=args.source,
             authored_path=args.authored,
         )
-        result = run_s2(config, dry_run=args.dry_run, force=args.force)
+        with writer_session(config, operation="s2", dry_run=args.dry_run):
+            result = run_s2(
+                config,
+                dry_run=args.dry_run,
+                force=args.force,
+                recenter=args.recenter,
+            )
     except (ValueError, RuntimeError, FileNotFoundError, PyMongoError) as exc:
         print(f"S2 failed: {exc}", file=sys.stderr)
         return 1

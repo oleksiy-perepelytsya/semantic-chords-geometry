@@ -23,6 +23,7 @@ from mm.ids import normalize_term
 from mm.s3_cm import centroid
 from mm.sketch import Sketch3
 from mm.vectors import VECTOR_SUBTYPE, l2_normalise, unpack_vec
+from mm.writer import ServingGate
 
 BUILD_ID = "build"
 VECTOR_INDEX = "bary_vector_1024"
@@ -268,6 +269,8 @@ class ContextSearchService:
         self.meta: Collection = db[config.mongo.meta]
         self._embedder = embedder
         self._mu: np.ndarray | None = None
+        self._mu_key: tuple[Any, Any] | None = None
+        self._gate = ServingGate(config, meta=self.meta)
 
     def close(self) -> None:
         if self._owns_client:
@@ -290,20 +293,24 @@ class ContextSearchService:
         return self._embedder
 
     def _load_mu(self) -> np.ndarray:
-        if self._mu is not None:
-            return self._mu
-        doc = self.meta.find_one({"_id": BUILD_ID}, {"embedding": 1})
+        doc = self.meta.find_one(
+            {"_id": BUILD_ID}, {"embedding": 1, "generation": 1}
+        )
         if doc is None:
             raise ContextSearchError(
                 "bary_meta build document is missing; run mm.update and "
                 "mm.s5_indexes first."
             )
-        blob = (doc.get("embedding") or {}).get("mu")
+        embedding = doc.get("embedding") or {}
+        blob = embedding.get("mu")
         if blob is None:
             raise ContextSearchError(
                 "bary_meta.embedding.mu is missing; rerun S2 to write the "
                 "centering vector."
             )
+        key = (doc.get("generation"), embedding.get("mu_sha"))
+        if self._mu is not None and key == self._mu_key:
+            return self._mu
         mu = unpack_vec(blob, self.dim)
         if mu.shape != (self.dim,):
             raise ContextSearchError(
@@ -312,6 +319,7 @@ class ContextSearchService:
         if not np.isfinite(mu).all():
             raise ContextSearchError("stored mu contains non-finite values.")
         self._mu = mu
+        self._mu_key = key
         return mu
 
     def embed_query(self, query: str) -> list[float]:
@@ -329,20 +337,21 @@ class ContextSearchService:
         query, doc_type, top_k, max_context = validate_search_request(
             query, doc_type, top_k, max_context
         )
-        query_vector = self.embed_query(query)
-        if doc_type == "chord":
-            return self._search_chords(
-                query_vector, top_k, include_attestations
+        with self._gate.request():
+            query_vector = self.embed_query(query)
+            if doc_type == "chord":
+                return self._search_chords(
+                    query_vector, top_k, include_attestations
+                )
+            hits = self._vector_hits(
+                query_vector,
+                node_type=None if doc_type == "any" else doc_type,
+                limit=top_k,
             )
-        hits = self._vector_hits(
-            query_vector,
-            node_type=None if doc_type == "any" else doc_type,
-            limit=top_k,
-        )
-        return self._expand_hits(
-            hits, max_context=max_context,
-            include_attestations=include_attestations,
-        )
+            return self._expand_hits(
+                hits, max_context=max_context,
+                include_attestations=include_attestations,
+            )
 
     def embed_terms(self, terms: Iterable[str]) -> dict[str, np.ndarray]:
         """Embed and center terms exactly as S2 stores them on term nodes."""
@@ -401,23 +410,24 @@ class ContextSearchService:
         cm1_terms, bridge_terms, cm2_terms, top_k = validate_chord_request(
             cm1_terms, bridge_terms, cm2_terms, top_k
         )
-        sketch = self.compose_chord_vector(
-            cm1_terms, bridge_terms, cm2_terms
-        )
-        hits = self._sketch_hits(sketch.tolist(), limit=top_k)
-        if not hits:
-            return []
-        cm_views: dict[str, dict[str, Any]] = {}
-        views = self._chord_views(hits, cm_views, include_attestations)
-        results: list[dict[str, Any]] = []
-        for hit in hits:
-            chord_id = str(hit["_id"])
-            view = views.get(chord_id)
-            if view is None:
-                continue
-            view["score"] = round(float(hit.get("score", 0.0)), 4)
-            results.append(view)
-        return results
+        with self._gate.request():
+            sketch = self.compose_chord_vector(
+                cm1_terms, bridge_terms, cm2_terms
+            )
+            hits = self._sketch_hits(sketch.tolist(), limit=top_k)
+            if not hits:
+                return []
+            cm_views: dict[str, dict[str, Any]] = {}
+            views = self._chord_views(hits, cm_views, include_attestations)
+            results: list[dict[str, Any]] = []
+            for hit in hits:
+                chord_id = str(hit["_id"])
+                view = views.get(chord_id)
+                if view is None:
+                    continue
+                view["score"] = round(float(hit.get("score", 0.0)), 4)
+                results.append(view)
+            return results
 
     def _sketch_hits(
         self,
@@ -463,31 +473,34 @@ class ContextSearchService:
         n, neighbours_k, min_attest = validate_random_request(
             n, neighbours_k, min_attest
         )
-        match: dict[str, Any] = {
-            "node_type": "chord",
-            "n_attest": {"$gte": min_attest},
-        }
-        if theory_of_mind:
-            match["theory_of_mind"] = theory_of_mind
-        docs = list(
-            self.nodes.aggregate([{"$match": match}, {"$sample": {"size": n}}])
-        )
-        if not docs:
-            return []
-        cm_views: dict[str, dict[str, Any]] = {}
-        views = self._chord_views(docs, cm_views, include_attestations)
-        results: list[dict[str, Any]] = []
-        for doc in docs:
-            chord_id = str(doc["_id"])
-            view = views.get(chord_id)
-            if view is None:
-                continue
-            if with_neighbours:
-                view["neighbours"] = self._sketch_neighbours(
-                    doc, neighbours_k, include_attestations
+        with self._gate.request():
+            match: dict[str, Any] = {
+                "node_type": "chord",
+                "n_attest": {"$gte": min_attest},
+            }
+            if theory_of_mind:
+                match["theory_of_mind"] = theory_of_mind
+            docs = list(
+                self.nodes.aggregate(
+                    [{"$match": match}, {"$sample": {"size": n}}]
                 )
-            results.append(view)
-        return results
+            )
+            if not docs:
+                return []
+            cm_views: dict[str, dict[str, Any]] = {}
+            views = self._chord_views(docs, cm_views, include_attestations)
+            results: list[dict[str, Any]] = []
+            for doc in docs:
+                chord_id = str(doc["_id"])
+                view = views.get(chord_id)
+                if view is None:
+                    continue
+                if with_neighbours:
+                    view["neighbours"] = self._sketch_neighbours(
+                        doc, neighbours_k, include_attestations
+                    )
+                results.append(view)
+            return results
 
     def _sketch_neighbours(
         self,

@@ -5,7 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 import unicodedata
-from typing import Any
+from typing import Any, Sequence
+
+#: Structural version of the recursive ordered-three composition.  It versions
+#: the *meaning* of a meta-chord, not the vector algorithm.
+META_COMPOSITION = "ordered3-v1"
 
 
 def canonical_json(value: Any) -> bytes:
@@ -75,4 +79,60 @@ def attestation_id(
             source_mb_id,
             source_level,
         ],
+    )
+
+
+# --- Recursive meta-chord identity (plan §4.2, §4.4) -----------------------
+#
+# A meta-chord is an ordered three-relation composition.  Its content identity
+# binds the ordered child references and the parent's own two tension labels.
+# ``shape_id`` describes only the ordered pattern of base/recursive children so
+# structurally incompatible tensor spaces can never be compared.
+
+
+def base_shape_id() -> str:
+    """Shape of a base chord: three ordered CM roles."""
+    return H("relation-shape", "chord")
+
+
+def meta_shape_id(child_shape_ids: Sequence[str]) -> str:
+    """Shape of a meta-chord from its three ordered child shape ids."""
+    if len(child_shape_ids) != 3:
+        raise ValueError("meta_shape_id needs exactly three child shape ids")
+    return H(
+        "relation-shape",
+        [META_COMPOSITION, *[str(shape) for shape in child_shape_ids]],
+    )
+
+
+def meta_chord_id(
+    cm1: str,
+    bridge: str,
+    cm2: str,
+    tension: dict[str, str | None],
+) -> str:
+    """Content id for a meta-chord over three ordered child relation ids."""
+    return H(
+        "meta-chord",
+        [
+            META_COMPOSITION,
+            cm1,
+            bridge,
+            cm2,
+            [tension["cm1"], tension["cm2"]],
+        ],
+    )
+
+
+def meta_attestation_id(
+    *,
+    file_sha: str,
+    source_line: int,
+    meta_chord: str,
+    tension_status: str,
+) -> str:
+    """Provenance id for one meta-chord proposal in one source file."""
+    return H(
+        "att-meta",
+        [file_sha, source_line, meta_chord, tension_status],
     )

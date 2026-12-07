@@ -1,0 +1,109 @@
+{
+  "schema_version": "mm-v2",
+  "id_scheme": "mm-id-v1",
+  "structural_meta_version": "ordered3-v1",
+  "embedding_dimensions": 1024,
+  "incremental_centering": "freeze_active_mu",
+  "cm_weighting": "uniform",
+  "mongo": {
+    "default_uri": "mongodb://localhost:27117/?directConnection=true",
+    "uri_env": "MODEL_MEMORY_MONGO_URI",
+    "default_database": "model_memory",
+    "database_env": "MODEL_MEMORY_DB",
+    "collections": {
+      "nodes": "bary_memory",
+      "attestations": "bary_attestations",
+      "meta": "bary_meta",
+      "quarantine": "bary_quarantine"
+    }
+  },
+  "normalization": {
+    "form": "NFKC",
+    "casefold": true,
+    "trim": true,
+    "collapse_whitespace": true
+  },
+  "embedding": {
+    "model": "qwen3-embedding:0.6b",
+    "d": 1024,
+    "centered": true,
+    "fingerprint": "auto"
+  },
+  "embedding_io": {
+    "url": "http://127.0.0.1:11435",
+    "url_env": "MODEL_MEMORY_OLLAMA_URL",
+    "batch_size": 32,
+    "batch_size_env": "MODEL_MEMORY_EMBED_BATCH",
+    "num_thread": 4,
+    "num_thread_env": "MODEL_MEMORY_EMBED_THREADS",
+    "num_gpu": 999,
+    "timeout_seconds": 600,
+    "retries": 3,
+    "keep_alive": "6h",
+    "cache_path": "cache/term_embeddings.sqlite",
+    "cache_path_env": "MODEL_MEMORY_EMBED_CACHE"
+  },
+  "base_sketch": {
+    "d": 1024,
+    "m": 4096,
+    "seeds": [17, 29, 43]
+  },
+  "meta_sketch": {
+    "d": 4096,
+    "m": 4096,
+    "seeds": [101, 103, 107]
+  },
+  "base_tension_sketch": {
+    "factor_dims": [1024, 1024, 1024, 4, 4],
+    "m": 4096,
+    "seeds": [211, 223, 227, 229, 233]
+  },
+  "meta_tension_sketch": {
+    "factor_dims": [4096, 4096, 4096, 4, 4],
+    "m": 4096,
+    "seeds": [307, 311, 313, 317, 331]
+  },
+  "tension_basis": "tau2-tensor-square-v1",
+  "sketch_storage": "raw_norm_unit_float32",
+  "tension_sketch_storage": "norm_unit_float32",
+  "norm_floor": 1e-12,
+  "meta_max_depth": 12,
+  "tension_similarity": "axis-compatible-v1",
+  "score_version": "role-additive-v1",
+  "role_weights": [0.25, 0.5, 0.25],
+  "exact_scan_threshold": 50000,
+  "recursive_pair_budget": 200000,
+  "sketch_candidates": 200,
+  "tension_sketch_candidates": 200,
+  "cm_candidates_per_role": 40,
+  "child_candidates_per_role": 20,
+  "candidate_id_cap": 50000,
+  "ann_num_candidates_multiplier": 20,
+  "expand_max_depth": 2,
+  "expand_max_nodes": 200,
+  "legacy_snapshot_policy": "strict",
+  "legacy_missing_tension": "backfill_unknown_with_provenance",
+  "node_types": {
+    "term": 15,
+    "cm": 14,
+    "chord": 13,
+    "meta_chord": {
+      "base_level": 13,
+      "max_depth": 12
+    },
+    "mb": [12, 1]
+  },
+  "vector_fields": {
+    "term": "vector",
+    "cm": "vector",
+    "chord": "sketch",
+    "meta_chord": "sketch",
+    "mb": "sketch"
+  },
+  "source": {
+    "default_path": "/home/alex/Projects/bary-memory/candidates.jsonl",
+    "path_env": "MODEL_MEMORY_SOURCE",
+    "authored_path": "data/authored.jsonl",
+    "authored_path_env": "MODEL_MEMORY_AUTHORED"
+  }
+}

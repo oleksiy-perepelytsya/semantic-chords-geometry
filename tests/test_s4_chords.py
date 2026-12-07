@@ -192,6 +192,8 @@ class S4DocumentTests(unittest.TestCase):
             set(doc),
             {
                 "_id",
+                "object_id",
+                "object_type",
                 "chord",
                 "file_sha",
                 "source_line",
