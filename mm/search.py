@@ -36,6 +36,7 @@ from mm.relations import (
     exact_rank_structural,
     expand_relation as _expand_relation,
     get_relation_view,
+    hybrid_candidate_ids,
     load_candidates,
     parents as _parents,
 )
@@ -965,16 +966,17 @@ class ContextSearchService:
                 qref = reader.get_node(relation_id)
                 if qref is None:
                     raise RelationSearchError(f"relation {relation_id} not found")
-                if score_mode in GEOMETRIC_MODES:
-                    for field in ("sketch", "sketch_tension"):
-                        doc = self.nodes.find_one(
-                            {"_id": relation_id}, {field: 1}
-                        ) or {}
-                        blob = doc.get(field)
-                        if blob is not None and getattr(
-                            blob, "subtype", None
-                        ) == VECTOR_SUBTYPE:
-                            query_units[field] = unpack_vec(blob, self.sketch_m)
+                for field in ("sketch", "sketch_tension"):
+                    doc = self.nodes.find_one(
+                        {"_id": relation_id}, {field: 1}
+                    ) or {}
+                    blob = doc.get(field)
+                    if blob is not None and getattr(
+                        blob, "subtype", None
+                    ) == VECTOR_SUBTYPE:
+                        query_units[field] = unpack_vec(blob, self.sketch_m)
+                if not qref.is_meta:
+                    reader.preload_cms([qref.cm1, qref.bridge, qref.cm2])
             else:
                 if cm1_terms is None or bridge_terms is None or cm2_terms is None:
                     raise ValueError(
@@ -1001,11 +1003,13 @@ class ContextSearchService:
                 )
                 for cid, vector in zip(ids, vecs):
                     reader.register_virtual_cm(cid, vector)
-                if score_mode in GEOMETRIC_MODES:
-                    state = tension or {"cm1": None, "cm2": None}
-                    query_units = base_query_units(
-                        self.config, vecs[0], vecs[1], vecs[2], state
-                    )
+                query_units = base_query_units(
+                    self.config,
+                    vecs[0],
+                    vecs[1],
+                    vecs[2],
+                    tension or {"cm1": None, "cm2": None},
+                )
             return self._run_relation_search(
                 reader,
                 qref,
@@ -1058,18 +1062,15 @@ class ContextSearchService:
                 id=None,
             )
             query_units: dict[str, np.ndarray] = {}
-            if score_mode in GEOMETRIC_MODES:
-                fields = meta_channels(
-                    self.config,
-                    [reader.unit(child.id, "sketch") for child in children],
-                    [reader.unit(child.id, "sketch_tension") for child in children],
-                    tension or {"cm1": None, "cm2": None},
-                )
-                for field in ("sketch", "sketch_tension"):
-                    if field in fields:
-                        query_units[field] = unpack_vec(
-                            fields[field], self.sketch_m
-                        )
+            fields = meta_channels(
+                self.config,
+                [reader.unit(child.id, "sketch") for child in children],
+                [reader.unit(child.id, "sketch_tension") for child in children],
+                tension or {"cm1": None, "cm2": None},
+            )
+            for field in ("sketch", "sketch_tension"):
+                if field in fields:
+                    query_units[field] = unpack_vec(fields[field], self.sketch_m)
             return self._run_relation_search(
                 reader,
                 qref,
@@ -1121,17 +1122,43 @@ class ContextSearchService:
                 f"exact requested but eligible population {eligible} exceeds "
                 f"threshold {self.config.exact_scan_threshold}"
             )
-        if not use_exact:
-            raise RelationSearchError(
-                f"hybrid execution is not implemented yet (eligible={eligible}); "
-                f"use execution='exact'"
+        candidate_report: dict[str, Any] | None = None
+        if use_exact:
+            docs = load_candidates(
+                self.nodes,
+                shape_id=qref.shape_id,
+                geometry_id=geometry_id,
+                node_type=node_type,
             )
-        docs = load_candidates(
-            self.nodes,
-            shape_id=qref.shape_id,
-            geometry_id=geometry_id,
-            node_type=node_type,
-        )
+            resolved_execution = "exact"
+        else:
+            candidates = hybrid_candidate_ids(
+                self.config,
+                self.nodes,
+                qref,
+                geometry_id,
+                query_sketch=query_units.get("sketch"),
+                query_tension_sketch=query_units.get("sketch_tension"),
+                tension_specified=qref.tension is not None,
+                cm_vectors=None if qref.is_meta else reader.cm_map(),
+            )
+            if candidates["truncated"]:
+                raise RelationSearchError(
+                    f"candidate union {candidates['union_before_cap']} exceeds cap "
+                    f"{self.config.candidate_id_cap}; exact serving required"
+                )
+            docs = load_candidates(
+                self.nodes,
+                shape_id=qref.shape_id,
+                geometry_id=geometry_id,
+                node_type=node_type,
+                eligible_ids=set(candidates["ids"]),
+            )
+            candidate_report = {
+                "sources": candidates["sources"],
+                "total": candidates["total"],
+            }
+            resolved_execution = "hybrid"
         if score_mode in (ROLE_ADDITIVE, BRIDGE_ONLY):
             ranked, pairs = exact_rank_structural(
                 reader,
@@ -1171,7 +1198,7 @@ class ContextSearchService:
             view["tension_compatibility"] = item["components"].get("tension_k")
             results.append(view)
         return {
-            "execution": "exact",
+            "execution": resolved_execution,
             "score_mode": score_mode,
             "tension_mode": mode,
             "score_version": SCORE_VERSION,
@@ -1179,6 +1206,7 @@ class ContextSearchService:
             "node_type": node_type,
             "eligible": eligible,
             "candidates": len(docs),
+            "candidate_sources": candidate_report,
             "pairs": pairs,
             "results": results,
         }

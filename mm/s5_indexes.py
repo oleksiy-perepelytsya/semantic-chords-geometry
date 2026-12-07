@@ -18,8 +18,9 @@ from pymongo.errors import PyMongoError
 
 from mm.config import PROJECT_ROOT, Config, load_config
 from mm.db import BUILD_TIMEOUT_MS, connect, scan_ids
-from mm.ids import attestation_id, chord_id, cm_id
+from mm.ids import attestation_id, base_shape_id, chord_id, cm_id
 from mm.ingest import iter_scan, scan_sources
+from mm.meta_chords import BASE_SKETCH_PROFILE, BASE_TENSION_SKETCH_PROFILE
 from mm.s2_terms import s2_is_running
 from mm.s3_cm import centroid, s3_is_running
 from mm.s4_chords import s4_is_running
@@ -74,7 +75,7 @@ def _status(ok: bool | None) -> str:
 def standard_index_specs(
     config: Config,
 ) -> dict[str, list[tuple[dict[str, int], dict[str, Any]]]]:
-    return {
+    specs: dict[str, list[tuple[dict[str, int], dict[str, Any]]]] = {
         config.mongo.nodes: [
             ({"node_type": 1, "level": 1}, {"name": "node_type_level"}),
             ({"terms": 1}, {"name": "terms"}),
@@ -105,10 +106,24 @@ def standard_index_specs(
         ],
         config.mongo.meta: [],
     }
+    if config.is_v2:
+        specs[config.mongo.nodes] += [
+            ({"node_type": 1, "cm1": 1}, {"name": "node_type_cm1"}),
+            ({"node_type": 1, "bridge": 1}, {"name": "node_type_bridge"}),
+            ({"node_type": 1, "cm2": 1}, {"name": "node_type_cm2"}),
+            ({"node_type": 1, "shape_id": 1}, {"name": "node_type_shape"}),
+            ({"node_type": 1, "depth": 1}, {"name": "node_type_depth"}),
+            ({"geometry_id": 1}, {"name": "geometry_id"}),
+        ]
+        specs[config.mongo.attestations] += [
+            ({"object_id": 1}, {"name": "object_id"}),
+            ({"object_type": 1}, {"name": "object_type"}),
+        ]
+    return specs
 
 
 def vector_index_specs(config: Config) -> list[dict[str, Any]]:
-    return [
+    specs = [
         {
             "name": "bary_vector_1024",
             "type": "vectorSearch",
@@ -144,6 +159,68 @@ def vector_index_specs(config: Config) -> list[dict[str, Any]]:
             },
         },
     ]
+    if config.is_v2:
+        specs += [
+            {
+                "name": "bary_vector_1024_v2",
+                "type": "vectorSearch",
+                "definition": {
+                    "fields": [
+                        {
+                            "type": "vector",
+                            "path": "vector",
+                            "numDimensions": 1024,
+                            "similarity": "cosine",
+                            "quantization": "scalar",
+                        },
+                        {"type": "filter", "path": "node_type"},
+                        {"type": "filter", "path": "geometry_id"},
+                        {"type": "filter", "path": "vector_status"},
+                    ]
+                },
+            },
+            {
+                "name": "bary_sketch_4096_v2",
+                "type": "vectorSearch",
+                "definition": {
+                    "fields": [
+                        {
+                            "type": "vector",
+                            "path": "sketch",
+                            "numDimensions": 4096,
+                            "similarity": "cosine",
+                            "quantization": "scalar",
+                        },
+                        {"type": "filter", "path": "node_type"},
+                        {"type": "filter", "path": "shape_id"},
+                        {"type": "filter", "path": "geometry_id"},
+                        {"type": "filter", "path": "vector_status"},
+                        {"type": "filter", "path": "tension_key"},
+                    ]
+                },
+            },
+            {
+                "name": "bary_tension_sketch_4096_v2",
+                "type": "vectorSearch",
+                "definition": {
+                    "fields": [
+                        {
+                            "type": "vector",
+                            "path": "sketch_tension",
+                            "numDimensions": 4096,
+                            "similarity": "cosine",
+                            "quantization": "scalar",
+                        },
+                        {"type": "filter", "path": "node_type"},
+                        {"type": "filter", "path": "shape_id"},
+                        {"type": "filter", "path": "geometry_id"},
+                        {"type": "filter", "path": "tension_vector_status"},
+                        {"type": "filter", "path": "tension_key"},
+                    ]
+                },
+            },
+        ]
+    return specs
 
 
 def _index_matches(
@@ -948,6 +1025,78 @@ def validate_vector_search(
     }
 
 
+def validate_v2(config: Config, db: Any, meta: dict[str, Any]) -> dict[str, Any]:
+    """Validate both geometry channels and metadata on an mm-v2 graph."""
+    if not config.is_v2:
+        return {"ok": None, "skipped": True, "reason": "flat-v1 config"}
+    nodes = db[config.mongo.nodes]
+    geometry_id = meta.get("geometry_id") or (meta.get("migrations", {}).get("v2", {}) or {}).get("geometry_id")
+    if not geometry_id:
+        return {"ok": False, "reason": "geometry_id missing from bary_meta"}
+    issues: list[str] = []
+    counts: dict[str, Any] = {}
+    for node_type in ("term", "cm"):
+        total = nodes.count_documents({"node_type": node_type})
+        ready = nodes.count_documents(
+            {
+                "node_type": node_type,
+                "geometry_id": geometry_id,
+                "vector_status": "ready",
+            }
+        )
+        counts[node_type] = {"total": total, "ready": ready}
+        if total != ready:
+            issues.append(f"{node_type} geometry/status mismatch ({ready}/{total})")
+    for node_type in ("chord", "meta_chord"):
+        total = nodes.count_documents({"node_type": node_type})
+        baseline = nodes.count_documents(
+            {
+                "node_type": node_type,
+                "geometry_id": geometry_id,
+                "sketch_profile": {
+                    "$in": [BASE_SKETCH_PROFILE, "tensor3-child4096-v1"]
+                },
+            }
+        )
+        tension = nodes.count_documents(
+            {
+                "node_type": node_type,
+                "geometry_id": geometry_id,
+                "tension_sketch_profile": {
+                    "$in": [
+                        BASE_TENSION_SKETCH_PROFILE,
+                        "tensor5-child4096-tau4-v1",
+                    ]
+                },
+            }
+        )
+        counts[node_type] = {
+            "total": total,
+            "baseline_profile": baseline,
+            "tension_profile": tension,
+        }
+        if baseline != total:
+            issues.append(f"{node_type} baseline profile incomplete ({baseline}/{total})")
+        if tension != total:
+            issues.append(f"{node_type} tension profile incomplete ({tension}/{total})")
+    base_shape_ok = nodes.count_documents(
+        {
+            "node_type": "chord",
+            "geometry_id": geometry_id,
+            "shape_id": {"$ne": base_shape_id()},
+        }
+    ) == 0
+    if not base_shape_ok:
+        issues.append("base chords with a non-base shape_id")
+    return {
+        "ok": not issues,
+        "geometry_id": geometry_id,
+        "counts": counts,
+        "base_shape_ok": base_shape_ok,
+        "issues": issues[:10],
+    }
+
+
 def validate_build(
     config: Config,
     db: Any,
@@ -1000,6 +1149,7 @@ def validate_build(
             "term_cm": term_cm_vectors,
             "chord": chord_vectors,
         },
+        "v2": validate_v2(config, db, meta),
         "identity": identity,
         "taint": taint_order["taint"],
         "order": taint_order["order"],
@@ -1356,6 +1506,29 @@ def run_s5(
         if not dry_run:
             write_reports(config, db, validation, index_info, report_out, json_out)
 
+        ann_ready: bool | None = None
+        if not dry_run and config.is_v2:
+            required = {
+                "bary_vector_1024_v2",
+                "bary_sketch_4096_v2",
+                "bary_tension_sketch_4096_v2",
+            }
+            ready = {
+                doc.get("name")
+                for doc in index_info["vector"]["indexes"]
+                if doc.get("status") == "READY" or doc.get("queryable")
+            }
+            ann_ready = required.issubset(ready)
+            db[config.mongo.meta].update_one(
+                {"_id": BUILD_ID},
+                {
+                    "$set": {
+                        "ann_ready": ann_ready,
+                        "ann_checked_at": _utcnow(),
+                    }
+                },
+            )
+
         return {
             "ok": bool(validation["ok"]),
             "dry_run": dry_run,
@@ -1364,6 +1537,7 @@ def run_s5(
             "database": config.mongo.database,
             "standard_indexes": standard,
             "vector_indexes": vector,
+            "ann_ready": ann_ready,
             "validation": validation,
             "report_path": None if dry_run else str(report_out),
             "json_report_path": None if dry_run else str(json_out),

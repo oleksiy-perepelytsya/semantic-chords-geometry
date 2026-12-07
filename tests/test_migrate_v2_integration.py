@@ -24,6 +24,7 @@ from mm.s2_terms import run_s2
 from mm.s3_cm import run_s3
 from mm.s4_chords import run_s4
 from mm.search import ContextSearchService
+from mm.s5_indexes import run_s5
 from mm.vectors import l2_normalise, unpack_vec
 
 MONGO_URI = "mongodb://localhost:27117/?directConnection=true"
@@ -192,6 +193,17 @@ class MigrateV2IntegrationTests(unittest.TestCase):
         again = run_migration(config, apply=True)
         self.assertEqual(again["chords"]["processed"], 0)
         self.assertEqual(again["chords"]["written"], 0)
+
+        # S5 validates both channels and the mm-v2 metadata.
+        s5 = run_s5(
+            config,
+            validate_only=True,
+            skip_vector=True,
+            report_path=Path(self.tmp.name) / "report.md",
+            json_report_path=Path(self.tmp.name) / "report.json",
+        )
+        self.assertTrue(s5["ok"], s5["validation"]["sections"].get("v2"))
+        self.assertTrue(s5["validation"]["sections"]["v2"]["ok"])
 
     def _chord_snapshot(self, cid: str) -> dict:
         db = self.client[DB_NAME]

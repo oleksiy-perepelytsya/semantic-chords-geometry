@@ -117,6 +117,9 @@ class MongoRelationReader:
             self.preload_cms([cm_id])
         return self._cm.get(cm_id)
 
+    def cm_map(self) -> dict[str, np.ndarray]:
+        return self._cm
+
     def cm_cosine(self, cm_x: str, cm_y: str) -> float:
         if cm_x == cm_y:
             return 1.0
@@ -174,6 +177,148 @@ def count_candidates(
     if geometry_id is not None:
         query["geometry_id"] = geometry_id
     return int(nodes.count_documents(query))
+
+
+VECTOR_V2_INDEX = "bary_vector_1024_v2"
+SKETCH_V2_INDEX = "bary_sketch_4096_v2"
+TENSION_SKETCH_V2_INDEX = "bary_tension_sketch_4096_v2"
+
+
+def _mongo_ann(
+    nodes: Any,
+    index: str,
+    path: str,
+    vector: np.ndarray,
+    k: int,
+    extra_filter: dict[str, Any],
+) -> list[str]:
+    pipeline = [
+        {
+            "$vectorSearch": {
+                "index": index,
+                "path": path,
+                "queryVector": [float(x) for x in vector],
+                "numCandidates": max(k * 20, 200),
+                "limit": int(k),
+                "filter": extra_filter,
+            }
+        },
+        {"$project": {"_id": 1}},
+    ]
+    return [str(doc["_id"]) for doc in nodes.aggregate(pipeline)]
+
+
+def _role_exact_ids(nodes: Any, node_type: str, refs: Iterable[str]) -> set[str]:
+    ids: set[str] = set()
+    for role in ("cm1", "bridge", "cm2"):
+        for doc in nodes.find(
+            {"node_type": node_type, role: {"$in": [r for r in refs if r]}},
+            {"_id": 1},
+        ):
+            ids.add(str(doc["_id"]))
+    return ids
+
+
+def hybrid_candidate_ids(
+    config: Any,
+    nodes: Any,
+    qref: RelationRef,
+    geometry_id: str,
+    *,
+    query_sketch: np.ndarray | None = None,
+    query_tension_sketch: np.ndarray | None = None,
+    tension_specified: bool = False,
+    cm_vectors: dict[str, np.ndarray] | None = None,
+    ann_search: Any | None = None,
+) -> dict[str, Any]:
+    """Union of ANN and role-expansion candidates for the hybrid path (§7.2)."""
+    ann = ann_search or (lambda index, path, vector, k, filt: _mongo_ann(
+        nodes, index, path, vector, k, filt
+    ))
+    node_type = qref.node_type
+    sources: dict[str, int] = {}
+    ids: set[str] = set()
+
+    def _add(name: str, found: Iterable[str]) -> None:
+        found = list(found)
+        sources[name] = len(found)
+        ids.update(found)
+
+    if query_sketch is not None:
+        _add(
+            "sketch_ann",
+            ann(
+                SKETCH_V2_INDEX,
+                "sketch",
+                query_sketch,
+                int(config.sketch_candidates),
+                {
+                    "node_type": node_type,
+                    "shape_id": qref.shape_id,
+                    "geometry_id": geometry_id,
+                    "vector_status": "ready",
+                },
+            ),
+        )
+    if tension_specified and query_tension_sketch is not None:
+        _add(
+            "tension_ann",
+            ann(
+                TENSION_SKETCH_V2_INDEX,
+                "sketch_tension",
+                query_tension_sketch,
+                int(config.tension_sketch_candidates),
+                {
+                    "node_type": node_type,
+                    "shape_id": qref.shape_id,
+                    "geometry_id": geometry_id,
+                    "tension_vector_status": "ready",
+                },
+            ),
+        )
+
+    refs = (qref.cm1, qref.bridge, qref.cm2)
+    _add("role_exact", _role_exact_ids(nodes, node_type, refs))
+
+    if not qref.is_meta and cm_vectors:
+        cm_ids: set[str] = set()
+        for ref in refs:
+            vector = cm_vectors.get(ref)
+            if vector is None:
+                continue
+            cm_ids.update(
+                ann(
+                    VECTOR_V2_INDEX,
+                    "vector",
+                    vector,
+                    int(config.cm_candidates_per_role),
+                    {
+                        "node_type": "cm",
+                        "geometry_id": geometry_id,
+                        "vector_status": "ready",
+                    },
+                )
+            )
+        if cm_ids:
+            for role in ("cm1", "bridge", "cm2"):
+                for doc in nodes.find(
+                    {"node_type": node_type, role: {"$in": sorted(cm_ids)}},
+                    {"_id": 1},
+                ):
+                    ids.add(str(doc["_id"]))
+        sources["cm_neighbour_expand"] = len(ids)
+
+    union_before_cap = len(ids)
+    cap = int(config.candidate_id_cap)
+    truncated = union_before_cap > cap
+    ordered = sorted(ids)
+    return {
+        "ids": ordered[:cap],
+        "sources": sources,
+        "total": len(ordered[:cap]),
+        "union_before_cap": union_before_cap,
+        "truncated": truncated,
+    }
 
 
 def exact_rank_structural(
