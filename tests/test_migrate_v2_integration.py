@@ -12,8 +12,9 @@ from pymongo.errors import PyMongoError
 
 from mm.config import PROJECT_ROOT, load_config
 from mm.db import connect
-from mm.ids import base_shape_id
+from mm.ids import base_shape_id, meta_chord_id, meta_shape_id
 from mm.ingest import scan_sources
+from mm.meta_ingest import _snapshot_child_id, run_meta_import
 from mm.meta_chords import BASE_SKETCH_PROFILE
 from mm.migrate_v2 import run_migration
 from mm.s0_bootstrap import write_build_meta
@@ -190,6 +191,103 @@ class MigrateV2IntegrationTests(unittest.TestCase):
         again = run_migration(config, apply=True)
         self.assertEqual(again["chords"]["processed"], 0)
         self.assertEqual(again["chords"]["written"], 0)
+
+    def _chord_snapshot(self, cid: str) -> dict:
+        db = self.client[DB_NAME]
+        doc = db.bary_memory.find_one({"_id": cid, "node_type": "chord"})
+
+        def terms(cm_ref: str) -> list[str]:
+            cm = db.bary_memory.find_one({"_id": cm_ref, "node_type": "cm"})
+            labels = {
+                t["_id"]: (t.get("text") or t["norm"])
+                for t in db.bary_memory.find(
+                    {"_id": {"$in": cm["terms"]}, "node_type": "term"}
+                )
+            }
+            return [labels[t] for t in cm["terms"]]
+
+        return {
+            "cm1_terms": terms(doc["cm1"]),
+            "bridge_terms": terms(doc["bridge"]),
+            "cm2_terms": terms(doc["cm2"]),
+            "tension": doc["tension"],
+        }
+
+    def test_meta_import_round_trip(self) -> None:
+        self._build_flat()
+        config = self._v2_config()
+        run_migration(config, apply=True)
+        db = self.client[DB_NAME]
+        chords = list(db.bary_memory.find({"node_type": "chord"}).limit(3))
+        ids = [doc["_id"] for doc in chords]
+        snaps = {cid: self._chord_snapshot(cid) for cid in ids}
+        tension = {"cm1": "+", "cm2": None}
+        row = {
+            "cm1_chord_id": ids[0],
+            "bridge_chord_id": ids[1],
+            "cm2_chord_id": ids[2],
+            "tension": tension,
+            "chords_by_id": {cid: snaps[cid] for cid in ids},
+            "author": "test",
+            "grounding_probes": ["probe"],
+        }
+        corrupted = {**row}
+        bad_snapshot = dict(snaps[ids[0]])
+        bad_snapshot["cm1_terms"] = [*bad_snapshot["cm1_terms"], "zzz-corrupt"]
+        corrupted["chords_by_id"] = {
+            ids[0]: bad_snapshot,
+            ids[1]: snaps[ids[1]],
+            ids[2]: snaps[ids[2]],
+        }
+        synthetic = {
+            "cm1_terms": ["syn-alpha"],
+            "bridge_terms": ["syn-beta"],
+            "cm2_terms": ["syn-gamma"],
+            "tension": {"cm1": "+", "cm2": "+"},
+        }
+        synthetic_id = _snapshot_child_id(synthetic)
+        missing = {**row, "cm2_chord_id": synthetic_id}
+        missing["chords_by_id"] = {
+            ids[0]: snaps[ids[0]],
+            ids[1]: snaps[ids[1]],
+            synthetic_id: synthetic,
+        }
+
+        path = Path(self.tmp.name) / "meta.jsonl"
+        path.write_text(
+            "\n".join(json.dumps(r) for r in (row, corrupted, missing)) + "\n",
+            encoding="utf-8",
+        )
+        result = run_meta_import(config, path=path, apply=True)
+        outcomes = {o["source_line"]: o["status"] for o in result["manifest"]}
+        self.assertEqual(
+            outcomes, {1: "accepted", 2: "quarantined", 3: "quarantined"}
+        )
+
+        parent_id = meta_chord_id(ids[0], ids[1], ids[2], tension)
+        node = db.bary_memory.find_one({"_id": parent_id})
+        self.assertEqual(node["node_type"], "meta_chord")
+        self.assertEqual(node["depth"], 1)
+        self.assertEqual(node["level"], 12)
+        self.assertEqual(
+            node["shape_id"], meta_shape_id([base_shape_id()] * 3)
+        )
+        self.assertEqual(node["sketch_profile"], "tensor3-child4096-v1")
+        self.assertEqual(
+            node["tension_sketch_profile"], "tensor5-child4096-tau4-v1"
+        )
+        self.assertEqual(node["vector_status"], "ready")
+        self.assertEqual(node["tension_vector_status"], "ready")
+        self.assertEqual(node["tension_key"], "p,u")
+        self.assertEqual(node["n_attest"], 1)
+        self.assertEqual(
+            db.bary_attestations.count_documents({"object_id": parent_id}), 1
+        )
+
+        # Idempotent rerun: no new attestations.
+        before = db.bary_attestations.count_documents({})
+        run_meta_import(config, path=path, apply=True)
+        self.assertEqual(db.bary_attestations.count_documents({}), before)
 
     def test_relation_search_and_traversal(self) -> None:
         self._build_flat()
