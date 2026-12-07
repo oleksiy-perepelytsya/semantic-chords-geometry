@@ -118,6 +118,20 @@ def _parse_meta_tension(
     return state, "explicit", None
 
 
+def _parse_canonical_tension(
+    obj: dict[str, Any],
+) -> tuple[dict[str, str | None] | None, str | None]:
+    raw = obj.get("tension")
+    if not isinstance(raw, dict) or "cm1" not in raw or "cm2" not in raw:
+        return None, "canonical tension requires both axes"
+    state: dict[str, str | None] = {}
+    for axis in ("cm1", "cm2"):
+        if raw[axis] not in VALID_TENSION:
+            return None, f"tension.{axis} invalid"
+        state[axis] = raw[axis]
+    return state, None
+
+
 def parse_meta_line(line_no: int, raw: bytes) -> ParsedRow:
     try:
         line = raw.decode("utf-8")
@@ -135,6 +149,34 @@ def parse_meta_line(line_no: int, raw: bytes) -> ParsedRow:
         return ParsedRow(
             line_no, "generation_error", None, str(obj.get("_error"))[:200], obj
         )
+    if obj.get("node_type") == "meta_chord" and all(
+        isinstance(obj.get(key), str) for key in ("cm1_id", "bridge_id", "cm2_id")
+    ):
+        tension, error = _parse_canonical_tension(obj)
+        if error is not None:
+            return ParsedRow(line_no, "malformed", None, "invalid_tension", obj)
+        probes_raw = obj.get("grounding_probes")
+        probes = (
+            tuple(p for p in probes_raw if isinstance(p, str))
+            if isinstance(probes_raw, list)
+            else ()
+        )
+        candidate = MetaCandidate(
+            source_line=line_no,
+            cm1=obj["cm1_id"],
+            bridge=obj["bridge_id"],
+            cm2=obj["cm2_id"],
+            tension=tension,  # type: ignore[arg-type]
+            tension_status="explicit",
+            snapshots={},
+            author=obj.get("author") if isinstance(obj.get("author"), str) else None,
+            grounding_probes=probes,
+            prompt_version=obj.get("_prompt_version"),
+            prompt_revision=obj.get("_prompt_revision"),
+            source_run_id=obj.get("source_run_id"),
+            source_cycle=obj.get("source_cycle") if isinstance(obj.get("source_cycle"), int) else None,
+        )
+        return ParsedRow(line_no, "candidate", candidate, None, obj)
     if not all(isinstance(obj.get(key), str) for key in LEGACY_TRIPLE):
         return ParsedRow(line_no, "malformed", None, "invalid_reference")
     tension, tension_status, error = _parse_meta_tension(obj)
@@ -195,49 +237,128 @@ def _unit(blob: Any, m: int) -> np.ndarray | None:
     return vector if np.isfinite(vector).all() else None
 
 
-def _resolve_children(
-    nodes: Any,
-    candidate: MetaCandidate,
-    staged: dict[str, dict[str, Any]],
-    dim: int,
-    m: int,
-) -> tuple[list[np.ndarray | None], list[np.ndarray | None], list[str], str | None]:
-    units: list[np.ndarray | None] = []
-    tension_units: list[np.ndarray | None] = []
-    shapes: list[str] = []
+@dataclass
+class ChildInfo:
+    id: str
+    node_type: str
+    shape_id: str
+    depth: int
+    unit: np.ndarray | None
+    tension_unit: np.ndarray | None
+
+
+def _child_info_from_node(doc: dict[str, Any], m: int) -> ChildInfo:
+    return ChildInfo(
+        id=doc["_id"],
+        node_type=doc.get("node_type", "chord"),
+        shape_id=doc.get("shape_id") or base_shape_id(),
+        depth=int(doc.get("depth", 0)),
+        unit=_unit(doc.get("sketch"), m),
+        tension_unit=_unit(doc.get("sketch_tension"), m),
+    )
+
+
+def _child_info_from_staged(node: dict[str, Any]) -> ChildInfo:
+    return ChildInfo(
+        id=node["id"],
+        node_type=node["node_type"],
+        shape_id=node["shape_id"],
+        depth=node["depth"],
+        unit=node["unit"],
+        tension_unit=node["tension_unit"],
+    )
+
+
+def _snapshots_reproduce(candidate: MetaCandidate) -> bool:
     for child_id in (candidate.cm1, candidate.bridge, candidate.cm2):
         snapshot = candidate.snapshots.get(child_id)
         if not isinstance(snapshot, dict):
-            return [], [], [], "child_snapshot_mismatch"
+            return False
         try:
-            recomputed = _snapshot_child_id(snapshot)
+            if _snapshot_child_id(snapshot) != child_id:
+                return False
         except ValueError:
-            return [], [], [], "child_snapshot_mismatch"
-        if recomputed != child_id:
-            return [], [], [], "child_snapshot_mismatch"
+            return False
+    return True
+
+
+def _resolve_candidate(
+    nodes: Any,
+    candidate: MetaCandidate,
+    staged: dict[str, dict[str, Any]],
+    pending_ids: set[str],
+    m: int,
+) -> tuple[list[ChildInfo] | None, str | None]:
+    infos: list[ChildInfo] = []
+    for child_id in (candidate.cm1, candidate.bridge, candidate.cm2):
         if child_id in staged:
-            node = staged[child_id]
-            units.append(node["unit"])
-            tension_units.append(node["tension_unit"])
-            shapes.append(node["shape_id"])
+            infos.append(_child_info_from_staged(staged[child_id]))
             continue
         doc = nodes.find_one(
             {"_id": child_id},
             {
+                "_id": 1,
                 "node_type": 1,
                 "sketch": 1,
                 "sketch_tension": 1,
                 "shape_id": 1,
+                "depth": 1,
             },
         )
-        if doc is None:
-            return [], [], [], "missing_child"
-        if doc.get("node_type") != "chord":
-            return [], [], [], "wrong_child_type"
-        units.append(_unit(doc.get("sketch"), m))
-        tension_units.append(_unit(doc.get("sketch_tension"), m))
-        shapes.append(doc.get("shape_id") or base_shape_id())
-    return units, tension_units, shapes, None
+        if doc is not None:
+            if doc.get("node_type") not in ("chord", "meta_chord"):
+                return None, "wrong_child_type"
+            infos.append(_child_info_from_node(doc, m))
+            continue
+        if child_id in pending_ids:
+            return None, "unresolved"
+        return None, "missing_child"
+    return infos, None
+
+
+def detect_cycles(edges: dict[str, list[str]]) -> tuple[list[str], list[str]]:
+    """Return ``(cycle_nodes, dependent_nodes)`` for a symbolic label graph."""
+
+    def reachable(start: str) -> set[str]:
+        seen: set[str] = set()
+        stack = [start]
+        while stack:
+            node = stack.pop()
+            for nxt in edges.get(node, []):
+                if nxt not in seen:
+                    seen.add(nxt)
+                    stack.append(nxt)
+        return seen
+
+    cycle_nodes = {node for node in edges if node in reachable(node)}
+    dependents: set[str] = set()
+    for node in edges:
+        if node in cycle_nodes:
+            continue
+        if reachable(node) & cycle_nodes:
+            dependents.add(node)
+    return sorted(cycle_nodes), sorted(dependents)
+
+
+def _unresolved_reason(start: str, edges: dict[str, set[str]]) -> str:
+    def reachable(node: str) -> set[str]:
+        seen: set[str] = set()
+        stack = [node]
+        while stack:
+            current = stack.pop()
+            for nxt in edges.get(current, set()):
+                if nxt not in seen:
+                    seen.add(nxt)
+                    stack.append(nxt)
+        return seen
+
+    reached = reachable(start)
+    if start in reached:
+        return "cycle"
+    for node in reached:
+        if node in reachable(node):
+            return "cycle"
+    return "missing_child"
 
 
 def _meta_attestation_document(
@@ -385,90 +506,142 @@ def _process(
     outcomes: list[RowOutcome] = []
     staged: dict[str, dict[str, Any]] = {}
     quarantine_docs: list[dict[str, Any]] = []
+
+    def quarantine(row: ParsedRow, reason: str, detail: str = "") -> None:
+        outcomes.append(RowOutcome(row.source_line, "quarantined", reason))
+        quarantine_docs.append(
+            _quarantine_document(file_sha, row.source_line, reason, detail, row.raw)
+        )
+
+    candidate_rows: list[ParsedRow] = []
     for row in parsed:
         if row.kind == "generation_error":
             outcomes.append(
                 RowOutcome(row.source_line, "generation_error", row.reason)
             )
-            continue
-        if row.kind == "malformed" or row.candidate is None:
-            outcomes.append(
-                RowOutcome(row.source_line, "malformed", row.reason)
-            )
+        elif row.kind == "malformed" or row.candidate is None:
+            outcomes.append(RowOutcome(row.source_line, "malformed", row.reason))
             quarantine_docs.append(
                 _quarantine_document(
-                    file_sha,
-                    row.source_line,
-                    row.reason or "malformed",
-                    "",
-                    row.raw,
+                    file_sha, row.source_line, row.reason or "malformed", "", row.raw
                 )
             )
-            continue
-        candidate = row.candidate
-        if not all(_valid_id(x) for x in (candidate.cm1, candidate.bridge, candidate.cm2)):
-            outcomes.append(
-                RowOutcome(row.source_line, "quarantined", "invalid_reference")
-            )
-            quarantine_docs.append(
-                _quarantine_document(
-                    file_sha,
-                    row.source_line,
-                    "invalid_reference",
-                    "child id is not a sha256 id",
-                    row.raw,
-                )
-            )
-            continue
-        units, tension_units, shapes, reason = _resolve_children(
-            nodes, candidate, staged, dim, m
-        )
-        if reason is not None:
-            outcomes.append(
-                RowOutcome(row.source_line, "quarantined", reason)
-            )
-            quarantine_docs.append(
-                _quarantine_document(
-                    file_sha,
-                    row.source_line,
-                    reason,
-                    "child resolution failed",
-                    row.raw,
-                )
-            )
-            continue
+        else:
+            candidate_rows.append(row)
 
+    # Group by parent id: duplicates share one immutable node.  Snapshot
+    # reproduction is validated per row, so a disagreeing duplicate is
+    # quarantined rather than masked by a valid sibling with the same id.
+    pending: dict[str, list[ParsedRow]] = {}
+    for row in candidate_rows:
+        candidate = row.candidate
+        assert candidate is not None
+        if not all(
+            _valid_id(x) for x in (candidate.cm1, candidate.bridge, candidate.cm2)
+        ):
+            quarantine(row, "invalid_reference", "child id is not a sha256 id")
+            continue
+        if candidate.snapshots and not _snapshots_reproduce(candidate):
+            quarantine(row, "child_snapshot_mismatch", "copied child id mismatch")
+            continue
         parent_id = meta_chord_id(
             candidate.cm1, candidate.bridge, candidate.cm2, candidate.tension
         )
-        fields = meta_relation_fields(geometry_id, 1, shapes)
-        fields.update(
-            meta_channels(config, units, tension_units, candidate.tension)
-        )
-        fields.update(
-            {
+        pending.setdefault(parent_id, []).append(row)
+
+    pending_ids = set(pending)
+    progress = True
+    while progress:
+        progress = False
+        for parent_id, rows in list(pending.items()):
+            infos, reason = _resolve_candidate(
+                nodes, rows[0].candidate, staged, pending_ids, m
+            )
+            if reason == "unresolved":
+                continue
+            if reason is not None:
+                for row in rows:
+                    quarantine(row, reason, "child resolution failed")
+                del pending[parent_id]
+                progress = True
+                continue
+            assert infos is not None
+            depth = 1 + max(info.depth for info in infos)
+            if depth > config.meta_max_depth:
+                for row in rows:
+                    quarantine(
+                        row,
+                        "depth_limit",
+                        f"depth {depth} > meta_max_depth {config.meta_max_depth}",
+                    )
+                del pending[parent_id]
+                progress = True
+                continue
+            candidate = rows[0].candidate
+            assert candidate is not None
+            fields = meta_relation_fields(
+                geometry_id, depth, [info.shape_id for info in infos]
+            )
+            fields.update(
+                meta_channels(
+                    config,
+                    [info.unit for info in infos],
+                    [info.tension_unit for info in infos],
+                    candidate.tension,
+                )
+            )
+            fields.update(
+                {
+                    "node_type": "meta_chord",
+                    "cm1": candidate.cm1,
+                    "bridge": candidate.bridge,
+                    "cm2": candidate.cm2,
+                    "tension": candidate.tension,
+                    "tension_key": tension_key(candidate.tension),
+                }
+            )
+            staged[parent_id] = {
+                "id": parent_id,
                 "node_type": "meta_chord",
-                "cm1": candidate.cm1,
-                "bridge": candidate.bridge,
-                "cm2": candidate.cm2,
-                "tension": candidate.tension,
-                "tension_key": tension_key(candidate.tension),
-            }
-        )
-        att = _meta_attestation_document(candidate, parent_id, file_sha)
-        staged[parent_id] = {
-            "fields": fields,
-            "attestation": att,
-            "unit": unpack_vec(fields["sketch"], m) if "sketch" in fields else None,
-            "tension_unit": (
-                unpack_vec(fields["sketch_tension"], m)
+                "fields": fields,
+                "attestations": [
+                    _meta_attestation_document(row.candidate, parent_id, file_sha)
+                    for row in rows
+                ],
+                "unit": unpack_vec(fields["sketch"], m)
+                if "sketch" in fields
+                else None,
+                "tension_unit": unpack_vec(fields["sketch_tension"], m)
                 if "sketch_tension" in fields
-                else None
-            ),
-            "shape_id": fields["shape_id"],
-            "depth": fields["depth"],
+                else None,
+                "shape_id": fields["shape_id"],
+                "depth": depth,
+            }
+            for row in rows:
+                outcomes.append(
+                    RowOutcome(row.source_line, "accepted", parent_id=parent_id)
+                )
+            del pending[parent_id]
+            progress = True
+
+    if pending:
+        edges = {
+            parent_id: {
+                child
+                for child in (
+                    rows[0].candidate.cm1,
+                    rows[0].candidate.bridge,
+                    rows[0].candidate.cm2,
+                )
+                if child in pending_ids
+            }
+            for parent_id, rows in pending.items()
         }
-        outcomes.append(RowOutcome(row.source_line, "accepted", parent_id=parent_id))
+        for parent_id, rows in pending.items():
+            reason = _unresolved_reason(parent_id, edges)
+            for row in rows:
+                quarantine(row, reason, "unresolved after topological staging")
+
     return outcomes, staged, quarantine_docs
 
 
@@ -488,11 +661,12 @@ def _publish(
     ]
     att_ops = [
         UpdateOne(
-            {"_id": node["attestation"]["_id"]},
-            {"$set": {k: v for k, v in node["attestation"].items() if k != "_id"}},
+            {"_id": att["_id"]},
+            {"$set": {k: v for k, v in att.items() if k != "_id"}},
             upsert=True,
         )
         for node in staged.values()
+        for att in node["attestations"]
     ]
     for start in range(0, len(node_ops), batch_size):
         batch = node_ops[start : start + batch_size]

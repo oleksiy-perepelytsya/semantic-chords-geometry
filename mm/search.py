@@ -23,6 +23,8 @@ from mm.ids import base_shape_id, cm_id, normalize_term
 from mm.meta_chords import (
     base_query_units,
     base_tension_sketcher,
+    meta_channels,
+    meta_shape_id,
     tension_key,
 )
 from mm.relations import (
@@ -687,10 +689,16 @@ class ContextSearchService:
         if include_attestations:
             chord_ids = [str(chord["_id"]) for chord in chord_list]
             for doc in self.attestations.find(
-                {"chord": {"$in": chord_ids}},
+                {
+                    "$or": [
+                        {"chord": {"$in": chord_ids}},
+                        {"object_id": {"$in": chord_ids}},
+                    ]
+                },
                 {
                     "_id": 1,
                     "chord": 1,
+                    "object_id": 1,
                     "source_line": 1,
                     "source_mb_id": 1,
                     "source_level": 1,
@@ -702,7 +710,7 @@ class ContextSearchService:
                     "independence": 1,
                 },
             ).sort("source_line", 1):
-                chord_id = str(doc.get("chord"))
+                chord_id = str(doc.get("chord") or doc.get("object_id"))
                 attestations_by_chord.setdefault(chord_id, []).append(
                     attestation_view(doc)
                 )
@@ -712,8 +720,11 @@ class ContextSearchService:
             chord_id = str(chord["_id"])
             view = {
                 "id": chord_id,
-                "node_type": "chord",
+                "node_type": chord.get("node_type", "chord"),
                 "level": chord.get("level", 13),
+                "depth": chord.get("depth"),
+                "shape_id": chord.get("shape_id"),
+                "tension_key": chord.get("tension_key"),
                 "cm1": cm_views.get(str(chord.get("cm1"))),
                 "bridge": cm_views.get(str(chord.get("bridge"))),
                 "cm2": cm_views.get(str(chord.get("cm2"))),
@@ -954,12 +965,6 @@ class ContextSearchService:
                 qref = reader.get_node(relation_id)
                 if qref is None:
                     raise RelationSearchError(f"relation {relation_id} not found")
-                if qref.is_meta:
-                    raise RelationSearchError(
-                        "meta-chord queries are enabled in P5"
-                    )
-                query_tension = qref.tension
-                shape = qref.shape_id
                 if score_mode in GEOMETRIC_MODES:
                     for field in ("sketch", "sketch_tension"):
                         doc = self.nodes.find_one(
@@ -994,8 +999,6 @@ class ContextSearchService:
                     tension=tension,
                     id=None,
                 )
-                query_tension = tension
-                shape = base_shape_id()
                 for cid, vector in zip(ids, vecs):
                     reader.register_virtual_cm(cid, vector)
                 if score_mode in GEOMETRIC_MODES:
@@ -1003,83 +1006,182 @@ class ContextSearchService:
                     query_units = base_query_units(
                         self.config, vecs[0], vecs[1], vecs[2], state
                     )
+            return self._run_relation_search(
+                reader,
+                qref,
+                query_units,
+                geometry_id=geometry_id,
+                score_mode=score_mode,
+                tension_mode=tension_mode,
+                execution=execution,
+                top_k=top_k,
+                include_attestations=include_attestations,
+                include_nonpositive=include_nonpositive,
+            )
 
-            mode = self._resolve_tension_mode(score_mode, tension_mode, query_tension)
-            eligible = count_candidates(
-                self.nodes, shape_id=shape, geometry_id=geometry_id
-            )
-            use_exact = execution == "exact" or (
-                execution == "auto"
-                and eligible <= self.config.exact_scan_threshold
-            )
-            if execution == "exact" and eligible > self.config.exact_scan_threshold:
+    def search_meta_chords(
+        self,
+        cm1_id: str,
+        bridge_id: str,
+        cm2_id: str,
+        *,
+        tension: dict[str, Any] | None = None,
+        score_mode: str = ROLE_ADDITIVE,
+        tension_mode: str = "auto",
+        execution: str = "auto",
+        top_k: int = 10,
+        include_attestations: bool = False,
+        include_nonpositive: bool = False,
+    ) -> dict[str, Any]:
+        """Score meta-chords structurally similar to a three-child query."""
+        with self._gate.request():
+            geometry_id = self._load_geometry_id()
+            if geometry_id is None:
                 raise RelationSearchError(
-                    f"exact requested but eligible population {eligible} exceeds "
-                    f"threshold {self.config.exact_scan_threshold}"
+                    "graph is not migrated to mm-v2; run mm.migrate_v2 first"
                 )
-            if not use_exact:
-                raise RelationSearchError(
-                    f"hybrid execution is not implemented yet "
-                    f"(eligible={eligible}); use execution='exact'"
-                )
-
-            docs = load_candidates(
-                self.nodes, shape_id=shape, geometry_id=geometry_id
-            )
-            if score_mode in (ROLE_ADDITIVE, BRIDGE_ONLY):
-                ranked, pairs = exact_rank_structural(
-                    reader,
-                    qref,
-                    docs,
-                    score_mode=score_mode,
-                    tension_mode=mode,
-                    weights=self.config.role_weights,
-                    pair_budget=self.config.recursive_pair_budget,
-                )
-            else:
-                ranked, pairs = exact_rank_geometric(
-                    reader,
-                    qref,
-                    query_units,
-                    docs,
-                    score_mode=score_mode,
-                    tension_mode=mode,
-                )
-
-            if not include_nonpositive:
-                ranked = [item for item in ranked if item["score"] > 0.0]
-            ranked = ranked[:top_k]
-            docs_by_id = {str(doc["_id"]): doc for doc in docs}
-            selected = [
-                docs_by_id[item["id"]]
-                for item in ranked
-                if item["id"] in docs_by_id
+            reader = self._reader()
+            children = [
+                reader.get_node(child)
+                for child in (cm1_id, bridge_id, cm2_id)
             ]
-            cm_views: dict[str, dict[str, Any]] = {}
-            views = self._chord_views(
-                selected, cm_views, include_attestations
+            if any(child is None for child in children):
+                raise RelationSearchError("a query child relation was not found")
+            qref = RelationRef(
+                node_type="meta_chord",
+                cm1=cm1_id,
+                bridge=bridge_id,
+                cm2=cm2_id,
+                shape_id=meta_shape_id([child.shape_id for child in children]),
+                depth=1 + max(child.depth for child in children),
+                tension=tension,
+                id=None,
             )
-            results: list[dict[str, Any]] = []
-            for item in ranked:
-                view = views.get(str(item["id"]))
-                if view is None:
-                    continue
-                view["score"] = item["score"]
-                view["score_mode"] = score_mode
-                view["components"] = item["components"]
-                view["tension_compatibility"] = item["components"].get("tension_k")
-                results.append(view)
-            return {
-                "execution": "exact",
-                "score_mode": score_mode,
-                "tension_mode": mode,
-                "score_version": SCORE_VERSION,
-                "geometry_id": geometry_id,
-                "eligible": eligible,
-                "candidates": len(docs),
-                "pairs": pairs,
-                "results": results,
-            }
+            query_units: dict[str, np.ndarray] = {}
+            if score_mode in GEOMETRIC_MODES:
+                fields = meta_channels(
+                    self.config,
+                    [reader.unit(child.id, "sketch") for child in children],
+                    [reader.unit(child.id, "sketch_tension") for child in children],
+                    tension or {"cm1": None, "cm2": None},
+                )
+                for field in ("sketch", "sketch_tension"):
+                    if field in fields:
+                        query_units[field] = unpack_vec(
+                            fields[field], self.sketch_m
+                        )
+            return self._run_relation_search(
+                reader,
+                qref,
+                query_units,
+                geometry_id=geometry_id,
+                score_mode=score_mode,
+                tension_mode=tension_mode,
+                execution=execution,
+                top_k=top_k,
+                include_attestations=include_attestations,
+                include_nonpositive=include_nonpositive,
+            )
+
+    def _run_relation_search(
+        self,
+        reader: MongoRelationReader,
+        qref: RelationRef,
+        query_units: dict[str, np.ndarray],
+        *,
+        geometry_id: str,
+        score_mode: str,
+        tension_mode: str,
+        execution: str,
+        top_k: int,
+        include_attestations: bool,
+        include_nonpositive: bool,
+    ) -> dict[str, Any]:
+        if score_mode in (TENSOR_PRODUCT, TENSION_FACTOR_PRODUCT) and qref.is_meta:
+            raise RelationSearchError(
+                "meta factor-product scoring is not supported; use role_additive, "
+                "bridge_only, or sketch_cosine"
+            )
+        mode = self._resolve_tension_mode(
+            score_mode, tension_mode, qref.tension
+        )
+        node_type = qref.node_type
+        eligible = count_candidates(
+            self.nodes,
+            shape_id=qref.shape_id,
+            geometry_id=geometry_id,
+            node_type=node_type,
+        )
+        use_exact = execution == "exact" or (
+            execution == "auto"
+            and eligible <= self.config.exact_scan_threshold
+        )
+        if execution == "exact" and eligible > self.config.exact_scan_threshold:
+            raise RelationSearchError(
+                f"exact requested but eligible population {eligible} exceeds "
+                f"threshold {self.config.exact_scan_threshold}"
+            )
+        if not use_exact:
+            raise RelationSearchError(
+                f"hybrid execution is not implemented yet (eligible={eligible}); "
+                f"use execution='exact'"
+            )
+        docs = load_candidates(
+            self.nodes,
+            shape_id=qref.shape_id,
+            geometry_id=geometry_id,
+            node_type=node_type,
+        )
+        if score_mode in (ROLE_ADDITIVE, BRIDGE_ONLY):
+            ranked, pairs = exact_rank_structural(
+                reader,
+                qref,
+                docs,
+                score_mode=score_mode,
+                tension_mode=mode,
+                weights=self.config.role_weights,
+                pair_budget=self.config.recursive_pair_budget,
+            )
+        else:
+            ranked, pairs = exact_rank_geometric(
+                reader,
+                qref,
+                query_units,
+                docs,
+                score_mode=score_mode,
+                tension_mode=mode,
+            )
+        if not include_nonpositive:
+            ranked = [item for item in ranked if item["score"] > 0.0]
+        ranked = ranked[:top_k]
+        docs_by_id = {str(doc["_id"]): doc for doc in docs}
+        selected = [
+            docs_by_id[item["id"]] for item in ranked if item["id"] in docs_by_id
+        ]
+        cm_views: dict[str, dict[str, Any]] = {}
+        views = self._chord_views(selected, cm_views, include_attestations)
+        results: list[dict[str, Any]] = []
+        for item in ranked:
+            view = views.get(str(item["id"]))
+            if view is None:
+                continue
+            view["score"] = item["score"]
+            view["score_mode"] = score_mode
+            view["components"] = item["components"]
+            view["tension_compatibility"] = item["components"].get("tension_k")
+            results.append(view)
+        return {
+            "execution": "exact",
+            "score_mode": score_mode,
+            "tension_mode": mode,
+            "score_version": SCORE_VERSION,
+            "geometry_id": geometry_id,
+            "node_type": node_type,
+            "eligible": eligible,
+            "candidates": len(docs),
+            "pairs": pairs,
+            "results": results,
+        }
 
     def get_relation(
         self,

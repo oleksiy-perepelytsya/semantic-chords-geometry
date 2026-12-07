@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
 from unittest.mock import patch
 
@@ -288,6 +289,114 @@ class MigrateV2IntegrationTests(unittest.TestCase):
         before = db.bary_attestations.count_documents({})
         run_meta_import(config, path=path, apply=True)
         self.assertEqual(db.bary_attestations.count_documents({}), before)
+
+    def test_recursive_meta_import_and_depth_limit(self) -> None:
+        self._build_flat()
+        config = self._v2_config()
+        run_migration(config, apply=True)
+        db = self.client[DB_NAME]
+        chords = [d["_id"] for d in db.bary_memory.find({"node_type": "chord"}).limit(3)]
+        plus = {"cm1": "+", "cm2": "+"}
+
+        r1 = {
+            "node_type": "meta_chord",
+            "cm1_id": chords[0],
+            "bridge_id": chords[1],
+            "cm2_id": chords[2],
+            "tension": plus,
+            "author": "t",
+        }
+        p1 = meta_chord_id(chords[0], chords[1], chords[2], plus)
+        null_tension = {"cm1": "+", "cm2": None}
+        r2 = {
+            "node_type": "meta_chord",
+            "cm1_id": p1,
+            "bridge_id": chords[1],
+            "cm2_id": chords[2],
+            "tension": null_tension,
+            "author": "t",
+        }
+        r3 = {
+            "node_type": "meta_chord",
+            "cm1_id": chords[0],
+            "bridge_id": chords[0],
+            "cm2_id": chords[2],
+            "tension": plus,
+            "author": "t",
+        }
+
+        # A depth chain 1..13: the 13th exceeds meta_max_depth (12).
+        chain_tension = {"cm1": "-", "cm2": "+"}
+        chain_ids: list[str] = []
+        chain_rows = []
+        previous = chords[0]
+        for _ in range(13):
+            row = {
+                "node_type": "meta_chord",
+                "cm1_id": previous,
+                "bridge_id": chords[1],
+                "cm2_id": chords[2],
+                "tension": chain_tension,
+                "author": "chain",
+            }
+            chain_rows.append(row)
+            previous = meta_chord_id(
+                previous, chords[1], chords[2], chain_tension
+            )
+            chain_ids.append(previous)
+
+        path = Path(self.tmp.name) / "recursive.jsonl"
+        path.write_text(
+            "\n".join(json.dumps(r) for r in (r1, r2, r3, *chain_rows)) + "\n",
+            encoding="utf-8",
+        )
+        result = run_meta_import(config, path=path, apply=True)
+        reasons = Counter(o["reason"] for o in result["manifest"])
+        self.assertEqual(reasons.get("depth_limit"), 1)
+
+        p2 = meta_chord_id(p1, chords[1], chords[2], null_tension)
+        node2 = db.bary_memory.find_one({"_id": p2})
+        self.assertEqual(node2["depth"], 2)
+        self.assertEqual(node2["level"], 11)
+        # depth 12 accepted, depth 13 rejected.
+        self.assertIsNotNone(db.bary_memory.find_one({"_id": chain_ids[11]}))
+        self.assertEqual(db.bary_memory.find_one({"_id": chain_ids[11]})["depth"], 12)
+        self.assertIsNone(db.bary_memory.find_one({"_id": chain_ids[12]}))
+
+        # Repeated reference in two roles is role-distinct, not a cycle.
+        repeated = meta_chord_id(chords[0], chords[0], chords[2], plus)
+        self.assertIsNotNone(db.bary_memory.find_one({"_id": repeated}))
+
+        service = ContextSearchService(config, client=self.client)
+        try:
+            meta_hits = service.search_relations(
+                relation_id=p1,
+                score_mode="role_additive",
+                tension_mode="compatible",
+                top_k=5,
+            )
+            self.assertEqual(meta_hits["node_type"], "meta_chord")
+            self.assertEqual(meta_hits["results"][0]["id"], p1)
+            self.assertAlmostEqual(meta_hits["results"][0]["score"], 1.0, places=5)
+
+            virtual = service.search_meta_chords(
+                chords[0], chords[1], chords[2], tension=plus, top_k=5
+            )
+            self.assertEqual(virtual["node_type"], "meta_chord")
+            self.assertEqual(virtual["results"][0]["id"], p1)
+
+            base_hits = service.search_relations(relation_id=chords[0], top_k=5)
+            self.assertTrue(
+                all(view["node_type"] == "chord" for view in base_hits["results"])
+            )
+            self.assertTrue(
+                all(
+                    view["node_type"] == "meta_chord"
+                    for view in meta_hits["results"]
+                )
+            )
+        finally:
+            service.close()
 
     def test_relation_search_and_traversal(self) -> None:
         self._build_flat()

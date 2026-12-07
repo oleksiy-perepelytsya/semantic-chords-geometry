@@ -362,6 +362,48 @@ async def search_relations(
 
 
 @mcp.tool()
+async def search_meta_chords(
+    cm1_id: str,
+    bridge_id: str,
+    cm2_id: str,
+    tension: dict[str, str | None] | None = None,
+    score_mode: str = "role_additive",
+    tension_mode: str = "auto",
+    execution: str = "auto",
+    top_k: int = 10,
+    include_attestations: bool = False,
+    include_nonpositive: bool = False,
+) -> str:
+    """Score meta-chords similar to a three-child query.
+
+    Supply the three ordered child relation ids (each a chord or meta-chord)
+    and an optional parent ``tension``.  Recursive ``role_additive`` scoring
+    applies tension at every aligned relation level.
+    """
+    try:
+        result = await anyio.to_thread.run_sync(
+            lambda: _get_service().search_meta_chords(
+                cm1_id,
+                bridge_id,
+                cm2_id,
+                tension=tension,
+                score_mode=score_mode,
+                tension_mode=tension_mode,
+                execution=execution,
+                top_k=top_k,
+                include_attestations=include_attestations,
+                include_nonpositive=include_nonpositive,
+            )
+        )
+    except ValueError as exc:
+        return _fmt({"status": "error", "message": str(exc)})
+    except Exception as exc:  # pragma: no cover - environment dependent
+        _log.exception("search_meta_chords failed")
+        return _fmt({"status": "error", "message": f"{type(exc).__name__}: {exc}"})
+    return _fmt(result)
+
+
+@mcp.tool()
 async def get_relation(
     relation_id: str,
     expand_depth: int = 0,
