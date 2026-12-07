@@ -21,6 +21,7 @@ from mm.s1_ingest import run_s1
 from mm.s2_terms import run_s2
 from mm.s3_cm import run_s3
 from mm.s4_chords import run_s4
+from mm.search import ContextSearchService
 from mm.vectors import l2_normalise, unpack_vec
 
 MONGO_URI = "mongodb://localhost:27117/?directConnection=true"
@@ -189,6 +190,46 @@ class MigrateV2IntegrationTests(unittest.TestCase):
         again = run_migration(config, apply=True)
         self.assertEqual(again["chords"]["processed"], 0)
         self.assertEqual(again["chords"]["written"], 0)
+
+    def test_relation_search_and_traversal(self) -> None:
+        self._build_flat()
+        config = self._v2_config()
+        run_migration(config, apply=True)
+        db = self.client[DB_NAME]
+        cid = db.bary_memory.find_one({"node_type": "chord"})["_id"]
+        service = ContextSearchService(config, client=self.client)
+        try:
+            structural = service.search_relations(
+                relation_id=cid,
+                score_mode="role_additive",
+                tension_mode="compatible",
+                top_k=5,
+            )
+            self.assertEqual(structural["execution"], "exact")
+            self.assertTrue(structural["geometry_id"].startswith("sha256:"))
+            self.assertEqual(structural["results"][0]["id"], cid)
+            self.assertAlmostEqual(structural["results"][0]["score"], 1.0, places=5)
+            self.assertEqual(
+                structural["results"][0]["tension_compatibility"], 1.0
+            )
+
+            geometric = service.search_relations(
+                relation_id=cid, score_mode="sketch_cosine", top_k=3
+            )
+            self.assertEqual(geometric["score_mode"], "sketch_cosine")
+            self.assertEqual(geometric["results"][0]["id"], cid)
+            self.assertGreater(geometric["results"][0]["score"], 0.999)
+
+            view = service.get_relation(cid, include_attestations=True)
+            self.assertEqual(view["node_type"], "chord")
+            self.assertEqual(len(view["cm1"]["terms"]), 2)
+            self.assertTrue(view["attestations"])
+
+            expanded = service.expand_relation(cid)
+            self.assertIn(cid, expanded["objects_by_id"])
+            self.assertEqual(service.parents(cid), [])
+        finally:
+            service.close()
 
 
 if __name__ == "__main__":

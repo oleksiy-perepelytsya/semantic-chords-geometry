@@ -36,6 +36,7 @@ __all__ = [
     "base_sketcher",
     "base_tension_sketcher",
     "base_channels",
+    "base_query_units",
     "meta_chord_id",
     "meta_shape_id",
     "base_shape_id",
@@ -127,3 +128,26 @@ def base_channels(
     if unit_t is not None:
         fields["sketch_tension"] = pack_vec(unit_t)
     return fields
+
+
+def base_query_units(
+    config: Any,
+    cm1: np.ndarray,
+    bridge: np.ndarray,
+    cm2: np.ndarray,
+    tension: dict[str, str | None],
+) -> dict[str, np.ndarray]:
+    """Unit sketches for an ephemeral base-chord query (both channels)."""
+    _raw, _norm, unit, _reason = raw_norm_unit(
+        base_sketcher(config)(cm1, bridge, cm2)
+    )
+    tsk = base_tension_sketcher(config)
+    _rt, _nt, unit_t, _reason_t = raw_norm_unit(
+        tsk(cm1, bridge, cm2, tension_lift(tension["cm1"]), tension_lift(tension["cm2"]))
+    )
+    units: dict[str, np.ndarray] = {}
+    if unit is not None:
+        units["sketch"] = unit
+    if unit_t is not None:
+        units["sketch_tension"] = unit_t
+    return units

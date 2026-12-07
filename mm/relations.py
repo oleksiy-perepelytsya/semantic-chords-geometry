@@ -1,0 +1,431 @@
+"""Mongo-backed relation reader, exact oracle, and bounded traversal (plan §7).
+
+The reader exposes only the fields the scorer needs.  Vector lookups are
+batch-loaded so an exact scan does not issue one query per CM or per sketch.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Iterable, Iterator
+
+import numpy as np
+
+from mm.ids import base_shape_id
+from mm.similarity import (
+    BRIDGE_ONLY,
+    DEFAULT_WEIGHTS,
+    IGNORE,
+    ROLE_ADDITIVE,
+    SCORE_VERSION,
+    TENSION_FACTOR_PRODUCT,
+    TENSION_SKETCH_COSINE,
+    TENSOR_PRODUCT,
+    SKETCH_COSINE,
+    RelationRef,
+    RelationScorer,
+    factor_product,
+    role_additive,
+    evaluate_tension,
+)
+from mm.vectors import VECTOR_SUBTYPE, unpack_vec
+
+RELATION_TYPES = ("chord", "meta_chord")
+REL_PROJECTION = {
+    "_id": 1,
+    "node_type": 1,
+    "cm1": 1,
+    "bridge": 1,
+    "cm2": 1,
+    "shape_id": 1,
+    "depth": 1,
+    "level": 1,
+    "tension": 1,
+    "n_attest": 1,
+    "theory_of_mind": 1,
+}
+CM_PROJECTION = {"_id": 1, "terms": 1, "vector": 1}
+VECTOR_CHUNK = 2_000
+PAGE_SIZE = 2_000
+
+
+class RelationSearchError(RuntimeError):
+    pass
+
+
+def _as_ref(doc: dict[str, Any]) -> RelationRef:
+    return RelationRef(
+        node_type=doc["node_type"],
+        cm1=doc["cm1"],
+        bridge=doc["bridge"],
+        cm2=doc["cm2"],
+        shape_id=doc.get("shape_id") or base_shape_id(),
+        depth=int(doc.get("depth", 0)),
+        tension=doc.get("tension"),
+        id=doc["_id"],
+    )
+
+
+class MongoRelationReader:
+    """Batch-loading reader for the recursive scorer."""
+
+    def __init__(self, nodes: Any, *, dim: int, m: int) -> None:
+        self.nodes = nodes
+        self.dim = int(dim)
+        self.m = int(m)
+        self._nodes: dict[str, RelationRef | None] = {}
+        self._cm: dict[str, np.ndarray] = {}
+        self._sketch: dict[tuple[str, str], np.ndarray] = {}
+        self.missing_cms: set[str] = set()
+
+    # -- node refs -----------------------------------------------------------
+
+    def get_node(self, relation_id: str) -> RelationRef | None:
+        if relation_id in self._nodes:
+            return self._nodes[relation_id]
+        doc = self.nodes.find_one(
+            {"_id": relation_id, "node_type": {"$in": list(RELATION_TYPES)}},
+            REL_PROJECTION,
+        )
+        ref = _as_ref(doc) if doc else None
+        self._nodes[relation_id] = ref
+        return ref
+
+    # -- CM vectors ----------------------------------------------------------
+
+    def register_virtual_cm(self, cm_id: str, vector: np.ndarray) -> None:
+        self._cm[cm_id] = np.asarray(vector, dtype=np.float32)
+
+    def preload_cms(self, cm_ids: Iterable[str]) -> None:
+        missing = sorted({c for c in cm_ids if c and c not in self._cm})
+        for start in range(0, len(missing), VECTOR_CHUNK):
+            chunk = missing[start : start + VECTOR_CHUNK]
+            for doc in self.nodes.find(
+                {"_id": {"$in": chunk}, "node_type": "cm"}, CM_PROJECTION
+            ):
+                blob = doc.get("vector")
+                if blob is None or getattr(blob, "subtype", None) != VECTOR_SUBTYPE:
+                    self.missing_cms.add(doc["_id"])
+                    continue
+                vector = unpack_vec(blob, self.dim)
+                if not np.isfinite(vector).all():
+                    self.missing_cms.add(doc["_id"])
+                    continue
+                self._cm[doc["_id"]] = vector
+
+    def cm_vector(self, cm_id: str) -> np.ndarray | None:
+        if cm_id not in self._cm:
+            self.preload_cms([cm_id])
+        return self._cm.get(cm_id)
+
+    def cm_cosine(self, cm_x: str, cm_y: str) -> float:
+        if cm_x == cm_y:
+            return 1.0
+        left = self.cm_vector(cm_x)
+        right = self.cm_vector(cm_y)
+        if left is None or right is None:
+            return 0.0
+        return float(np.dot(left, right))
+
+    # -- stored unit sketches ------------------------------------------------
+
+    def preload_sketches(self, rel_ids: Iterable[str], field: str) -> None:
+        missing = sorted({r for r in rel_ids if r and (r, field) not in self._sketch})
+        for start in range(0, len(missing), VECTOR_CHUNK):
+            chunk = missing[start : start + VECTOR_CHUNK]
+            for doc in self.nodes.find(
+                {"_id": {"$in": chunk}, "node_type": {"$in": list(RELATION_TYPES)}},
+                {field: 1},
+            ):
+                blob = doc.get(field)
+                if blob is None or getattr(blob, "subtype", None) != VECTOR_SUBTYPE:
+                    continue
+                self._sketch[(doc["_id"], field)] = unpack_vec(blob, self.m)
+
+    def unit(self, rel_id: str, field: str) -> np.ndarray | None:
+        if (rel_id, field) not in self._sketch:
+            self.preload_sketches([rel_id], field)
+        return self._sketch.get((rel_id, field))
+
+
+def load_candidates(
+    nodes: Any,
+    *,
+    shape_id: str,
+    geometry_id: str | None,
+    node_type: str = "chord",
+    eligible_ids: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    query: dict[str, Any] = {"node_type": node_type, "shape_id": shape_id}
+    if geometry_id is not None:
+        query["geometry_id"] = geometry_id
+    if eligible_ids is not None:
+        query["_id"] = {"$in": sorted(eligible_ids)}
+    return list(nodes.find(query, REL_PROJECTION))
+
+
+def count_candidates(
+    nodes: Any,
+    *,
+    shape_id: str,
+    geometry_id: str | None,
+    node_type: str = "chord",
+) -> int:
+    query: dict[str, Any] = {"node_type": node_type, "shape_id": shape_id}
+    if geometry_id is not None:
+        query["geometry_id"] = geometry_id
+    return int(nodes.count_documents(query))
+
+
+def exact_rank_structural(
+    reader: MongoRelationReader,
+    query: RelationRef,
+    candidate_docs: list[dict[str, Any]],
+    *,
+    score_mode: str,
+    tension_mode: str,
+    weights: tuple[float, float, float] = DEFAULT_WEIGHTS,
+    pair_budget: int = 200_000,
+) -> tuple[list[dict[str, Any]], int]:
+    """Rank base chords with the recursive role-additive / bridge-only score."""
+    if score_mode not in (ROLE_ADDITIVE, BRIDGE_ONLY):
+        raise RelationSearchError(f"unsupported structural mode {score_mode!r}")
+    refs = [_as_ref(doc) for doc in candidate_docs]
+    # Preload every CM the scan will touch.
+    cm_ids: set[str] = set()
+    for ref in [query, *refs]:
+        cm_ids.update((ref.cm1, ref.bridge, ref.cm2))
+    reader.preload_cms(cm_ids)
+
+    scorer = RelationScorer(
+        reader, weights=weights, tension_mode=tension_mode, pair_budget=pair_budget
+    )
+    results, pairs = scorer.score_many(query, refs)
+    ranked: list[dict[str, Any]] = []
+    for ref, result in zip(refs, results):
+        if not result.eligible:
+            continue
+        if score_mode == BRIDGE_ONLY:
+            score = _bridge_only_score(reader, query, ref, tension_mode)
+        else:
+            score = result.score
+        if score > 0.0:
+            ranked.append(
+                {
+                    "id": ref.id,
+                    "score": score,
+                    "eligible": True,
+                    "components": result.components,
+                }
+            )
+    ranked.sort(key=lambda item: (-item["score"], str(item["id"])))
+    return ranked, pairs
+
+
+def _root_k(
+    tension_mode: str,
+    query: dict[str, str | None] | None,
+    candidate: dict[str, str | None] | None,
+) -> float:
+    return evaluate_tension(tension_mode, query, candidate)[0]
+
+
+def _bridge_only_score(
+    reader: MongoRelationReader,
+    query: RelationRef,
+    candidate: RelationRef,
+    tension_mode: str,
+) -> float:
+    k = _root_k(tension_mode, query.tension, candidate.tension)
+    bridge = min(max(reader.cm_cosine(query.bridge, candidate.bridge), 0.0), 1.0)
+    return k * bridge
+
+
+def exact_rank_geometric(
+    reader: MongoRelationReader,
+    query: RelationRef,
+    query_units: dict[str, np.ndarray],
+    candidate_docs: list[dict[str, Any]],
+    *,
+    score_mode: str,
+    tension_mode: str,
+) -> tuple[list[dict[str, Any]], int]:
+    """Rank base chords by a named geometric score.
+
+    ``query_units`` holds the query chord's own ``sketch`` and, for the
+    tension-aware channel, ``sketch_tension``.
+    """
+    refs = [_as_ref(doc) for doc in candidate_docs]
+    pairs = 0
+    if score_mode in (TENSOR_PRODUCT, TENSION_FACTOR_PRODUCT):
+        cm_ids: set[str] = set()
+        for ref in [query, *refs]:
+            cm_ids.update((ref.cm1, ref.bridge, ref.cm2))
+        reader.preload_cms(cm_ids)
+    field = (
+        "sketch_tension"
+        if score_mode == TENSION_SKETCH_COSINE
+        else "sketch"
+    )
+    reader.preload_sketches([r.id for r in refs if r.id], field)
+
+    ranked: list[dict[str, Any]] = []
+    for ref in refs:
+        pairs += 1
+        components: dict[str, Any] = {}
+        if score_mode in (TENSOR_PRODUCT, TENSION_FACTOR_PRODUCT):
+            c1 = reader.cm_cosine(query.cm1, ref.cm1)
+            cb = reader.cm_cosine(query.bridge, ref.bridge)
+            c2 = reader.cm_cosine(query.cm2, ref.cm2)
+            score = factor_product(c1, cb, c2)
+            components = {"factor_product": score, "c1": c1, "cb": cb, "c2": c2}
+            if score_mode == TENSION_FACTOR_PRODUCT:
+                k = _root_k(tension_mode, query.tension, ref.tension)
+                score = score * k
+                components["tension_k"] = k
+        else:
+            query_unit = query_units.get(field)
+            candidate_unit = reader.unit(ref.id, field) if ref.id else None
+            if query_unit is None or candidate_unit is None:
+                continue
+            score = float(np.dot(query_unit, candidate_unit))
+            components = {"sketch_cosine": score}
+        if score > 0.0:
+            ranked.append(
+                {
+                    "id": ref.id,
+                    "score": score,
+                    "eligible": True,
+                    "components": components,
+                }
+            )
+    ranked.sort(key=lambda item: (-item["score"], str(item["id"])))
+    return ranked, pairs
+
+
+# ---------------------------------------------------------------------------
+# Lookup and bounded traversal
+# ---------------------------------------------------------------------------
+
+
+def _term_labels(nodes: Any, term_ids: Iterable[str]) -> dict[str, str]:
+    ids = [str(t) for t in term_ids]
+    if not ids:
+        return {}
+    labels: dict[str, str] = {}
+    for doc in nodes.find(
+        {"_id": {"$in": ids}, "node_type": "term"}, {"text": 1, "norm": 1}
+    ):
+        labels[str(doc["_id"])] = (
+            doc.get("text") or doc.get("norm") or str(doc["_id"])
+        )
+    return labels
+
+
+def _cm_view(nodes: Any, cm_id: str, cache: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
+    if cm_id in cache:
+        return cache[cm_id]
+    doc = nodes.find_one({"_id": cm_id, "node_type": "cm"}, {"terms": 1})
+    if doc is None:
+        return None
+    labels = _term_labels(nodes, doc.get("terms") or [])
+    view = {
+        "id": cm_id,
+        "terms": [labels.get(str(t), str(t)) for t in doc.get("terms") or []],
+    }
+    cache[cm_id] = view
+    return view
+
+
+def get_relation_view(nodes: Any, relation_id: str, *, expand_depth: int = 0) -> dict[str, Any] | None:
+    doc = nodes.find_one(
+        {"_id": relation_id, "node_type": {"$in": list(RELATION_TYPES)}},
+        REL_PROJECTION,
+    )
+    if doc is None:
+        return None
+    cm_cache: dict[str, dict[str, Any]] = {}
+    node_type = doc["node_type"]
+    view: dict[str, Any] = {
+        "id": doc["_id"],
+        "node_type": node_type,
+        "depth": int(doc.get("depth", 0)),
+        "level": int(doc.get("level", 0)),
+        "shape_id": doc.get("shape_id"),
+        "tension": doc.get("tension"),
+        "tension_key": doc.get("tension_key"),
+        "n_attest": int(doc.get("n_attest", 0)),
+        "theory_of_mind": sorted(doc.get("theory_of_mind") or []),
+    }
+    if node_type == "chord":
+        view["cm1"] = _cm_view(nodes, doc["cm1"], cm_cache)
+        view["bridge"] = _cm_view(nodes, doc["bridge"], cm_cache)
+        view["cm2"] = _cm_view(nodes, doc["cm2"], cm_cache)
+    else:
+        view["cm1"] = get_relation_view(nodes, doc["cm1"]) if expand_depth > 0 else doc["cm1"]
+        view["bridge"] = get_relation_view(nodes, doc["bridge"]) if expand_depth > 0 else doc["bridge"]
+        view["cm2"] = get_relation_view(nodes, doc["cm2"]) if expand_depth > 0 else doc["cm2"]
+    return view
+
+
+def parents(
+    nodes: Any, relation_id: str, *, role: str | None = None, limit: int = 50
+) -> list[dict[str, Any]]:
+    roles = [role] if role in ("cm1", "bridge", "cm2") else ["cm1", "bridge", "cm2"]
+    found: dict[str, dict[str, Any]] = {}
+    for field in roles:
+        for doc in nodes.find(
+            {"node_type": "meta_chord", field: relation_id},
+            REL_PROJECTION,
+        ).limit(limit):
+            found[doc["_id"]] = {
+                "id": doc["_id"],
+                "role": field,
+                "depth": int(doc.get("depth", 0)),
+                "level": int(doc.get("level", 0)),
+                "tension": doc.get("tension"),
+            }
+    return sorted(found.values(), key=lambda item: (item["id"], item["role"]))[:limit]
+
+
+def expand_relation(
+    nodes: Any,
+    relation_id: str,
+    *,
+    max_depth: int = 2,
+    max_nodes: int = 200,
+) -> dict[str, Any]:
+    """BFS over the authoritative hierarchy references (§4.4)."""
+    objects: dict[str, dict[str, Any]] = {}
+    truncated = False
+    frontier = [(relation_id, 0, "root")]
+    while frontier:
+        current, depth, role = frontier.pop(0)
+        if current in objects:
+            continue
+        doc = nodes.find_one(
+            {"_id": current, "node_type": {"$in": list(RELATION_TYPES)}},
+            REL_PROJECTION,
+        )
+        if doc is None:
+            continue
+        if len(objects) >= max_nodes:
+            truncated = True
+            break
+        objects[current] = {
+            "id": current,
+            "node_type": doc["node_type"],
+            "depth": int(doc.get("depth", 0)),
+            "level": int(doc.get("level", 0)),
+            "role": role,
+            "tension": doc.get("tension"),
+        }
+        if doc["node_type"] == "meta_chord" and depth < max_depth:
+            for child_role in ("cm1", "bridge", "cm2"):
+                frontier.append((doc[child_role], depth + 1, child_role))
+    return {
+        "root": relation_id,
+        "objects_by_id": objects,
+        "truncated": truncated,
+        "max_depth": max_depth,
+        "max_nodes": max_nodes,
+    }

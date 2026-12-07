@@ -314,6 +314,109 @@ async def random_chord(
     return _fmt(results)
 
 
+@mcp.tool()
+async def search_relations(
+    relation_id: str | None = None,
+    cm1_terms: str | list[str] | None = None,
+    bridge_terms: str | list[str] | None = None,
+    cm2_terms: str | list[str] | None = None,
+    tension: dict[str, str | None] | None = None,
+    score_mode: str = "role_additive",
+    tension_mode: str = "auto",
+    execution: str = "auto",
+    top_k: int = 10,
+    include_attestations: bool = False,
+    include_nonpositive: bool = False,
+) -> str:
+    """Exact v2 relation search with named scores and explicit tension.
+
+    Supply either an existing ``relation_id`` or the three role term lists of a
+    base chord.  ``score_mode`` is one of ``role_additive`` (primary),
+    ``bridge_only``, ``tensor_product``, ``sketch_cosine``,
+    ``tension_factor_product``, ``tension_sketch_cosine``.  ``tension_mode`` is
+    ``auto``, ``ignore``, ``exact_state``, or ``compatible``.  Returns named
+    component scores, the execution mode, geometry id, and score version.
+    """
+    try:
+        result = await anyio.to_thread.run_sync(
+            lambda: _get_service().search_relations(
+                relation_id=relation_id,
+                cm1_terms=cm1_terms,
+                bridge_terms=bridge_terms,
+                cm2_terms=cm2_terms,
+                tension=tension,
+                score_mode=score_mode,
+                tension_mode=tension_mode,
+                execution=execution,
+                top_k=top_k,
+                include_attestations=include_attestations,
+                include_nonpositive=include_nonpositive,
+            )
+        )
+    except ValueError as exc:
+        return _fmt({"status": "error", "message": str(exc)})
+    except Exception as exc:  # pragma: no cover - environment dependent
+        _log.exception("search_relations failed")
+        return _fmt({"status": "error", "message": f"{type(exc).__name__}: {exc}"})
+    return _fmt(result)
+
+
+@mcp.tool()
+async def get_relation(
+    relation_id: str,
+    expand_depth: int = 0,
+    include_attestations: bool = False,
+) -> str:
+    """Return one relation (chord or meta-chord) by id."""
+    try:
+        result = await anyio.to_thread.run_sync(
+            lambda: _get_service().get_relation(
+                relation_id,
+                expand_depth=expand_depth,
+                include_attestations=include_attestations,
+            )
+        )
+    except Exception as exc:  # pragma: no cover - environment dependent
+        return _fmt({"status": "error", "message": f"{type(exc).__name__}: {exc}"})
+    return _fmt(result)
+
+
+@mcp.tool()
+async def relation_parents(
+    relation_id: str,
+    role: str | None = None,
+    limit: int = 50,
+) -> str:
+    """Return meta-chords that reference ``relation_id`` in any (or one) role."""
+    try:
+        result = await anyio.to_thread.run_sync(
+            lambda: _get_service().parents(
+                relation_id, role=role, limit=limit
+            )
+        )
+    except Exception as exc:  # pragma: no cover - environment dependent
+        return _fmt({"status": "error", "message": f"{type(exc).__name__}: {exc}"})
+    return _fmt(result)
+
+
+@mcp.tool()
+async def expand_relation(
+    relation_id: str,
+    max_depth: int = 2,
+    max_nodes: int = 200,
+) -> str:
+    """Bounded expansion of a relation's hierarchy references."""
+    try:
+        result = await anyio.to_thread.run_sync(
+            lambda: _get_service().expand_relation(
+                relation_id, max_depth=max_depth, max_nodes=max_nodes
+            )
+        )
+    except Exception as exc:  # pragma: no cover - environment dependent
+        return _fmt({"status": "error", "message": f"{type(exc).__name__}: {exc}"})
+    return _fmt(result)
+
+
 async def add_chord(
     cm1_terms: str | list[str],
     bridge_terms: str | list[str],
