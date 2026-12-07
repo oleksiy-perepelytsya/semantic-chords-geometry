@@ -254,20 +254,38 @@ def run_s3(
             },
         )
 
+        geometry_id = None
+        if config.is_v2:
+            embedding_meta = existing_meta.get("embedding") or {}
+            mu_sha = embedding_meta.get("mu_sha")
+            if mu_sha is None:
+                raise RuntimeError(
+                    "S3 with an mm-v2 config requires embedding.mu_sha; run S2 first"
+                )
+            geometry_id = config.geometry_id(
+                model_fingerprint=embedding_meta.get("fingerprint")
+                or config.model_fingerprint,
+                mu_sha=mu_sha,
+            )
+
         written = 0
         ops: list[UpdateOne] = []
         for cid, norm_terms in cms.items():
             ids = [term_id(term) for term in norm_terms]
             stack = np.stack([vectors[tid] for tid in ids])
             cm_vector = centroid(list(stack))
+            set_fields: dict[str, Any] = {
+                "terms": sorted(ids),
+                "vector": pack_vec(cm_vector),
+            }
+            if geometry_id is not None:
+                set_fields["geometry_id"] = geometry_id
+                set_fields["vector_status"] = "ready"
             ops.append(
                 UpdateOne(
                     {"_id": cid},
                     {
-                        "$set": {
-                            "terms": sorted(ids),
-                            "vector": pack_vec(cm_vector),
-                        },
+                        "$set": set_fields,
                         "$setOnInsert": {
                             "node_type": "cm",
                             "level": 14,

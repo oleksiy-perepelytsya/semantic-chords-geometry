@@ -346,16 +346,28 @@ def run_s2(
             assert active_mu is not None
             mu = active_mu
         mu_sha = vector_sha(mu)
+        geometry_id = None
+        if config.is_v2:
+            geometry_id = config.geometry_id(
+                model_fingerprint=fingerprint, mu_sha=mu_sha
+            )
 
         written = 0
         ops: list[UpdateOne] = []
         for term in target_terms:
             centred = l2_normalise(vectors[term] - mu)
+            set_fields: dict[str, Any] = {
+                "vector": pack_vec(centred),
+                "norm": term,
+            }
+            if geometry_id is not None:
+                set_fields["geometry_id"] = geometry_id
+                set_fields["vector_status"] = "ready"
             ops.append(
                 UpdateOne(
                     {"_id": term_id(term)},
                     {
-                        "$set": {"vector": pack_vec(centred), "norm": term},
+                        "$set": set_fields,
                         "$setOnInsert": {
                             "node_type": "term",
                             "level": 15,

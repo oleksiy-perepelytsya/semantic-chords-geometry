@@ -1,0 +1,195 @@
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+from pymongo.errors import PyMongoError
+
+from mm.config import PROJECT_ROOT, load_config
+from mm.db import connect
+from mm.ids import base_shape_id
+from mm.ingest import scan_sources
+from mm.meta_chords import BASE_SKETCH_PROFILE
+from mm.migrate_v2 import run_migration
+from mm.s0_bootstrap import write_build_meta
+from mm.s1_ingest import run_s1
+from mm.s2_terms import run_s2
+from mm.s3_cm import run_s3
+from mm.s4_chords import run_s4
+from mm.vectors import l2_normalise, unpack_vec
+
+MONGO_URI = "mongodb://localhost:27117/?directConnection=true"
+DB_NAME = "model_memory_p2_test"
+DIM = 1024
+
+
+def _mongo_available() -> bool:
+    try:
+        client = connect(MONGO_URI, timeout_ms=1_000)
+    except (PyMongoError, OSError):
+        return False
+    client.close()
+    return True
+
+
+class FakeEmbedder:
+    model = "fake-embedder"
+    dim = DIM
+
+    def embed(self, texts):
+        out = []
+        for text in texts:
+            rng = np.random.default_rng(abs(hash(text)) % (2**32))
+            out.append(l2_normalise(rng.normal(size=DIM).astype(np.float32)))
+        return out
+
+
+def _row(a, b, c, tension) -> str:
+    return json.dumps(
+        {
+            "cm1_terms": a,
+            "bridge_terms": b,
+            "cm2_terms": c,
+            "tension": tension,
+            "author": "test",
+        }
+    ) + "\n"
+
+
+@unittest.skipUnless(_mongo_available(), "MongoDB on :27117 is not reachable")
+class MigrateV2IntegrationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        tmp = Path(self.tmp.name)
+        self.source = tmp / "source.jsonl"
+        self.authored = tmp / "authored.jsonl"
+        self.source.write_text(
+            _row(["alpha", "beta"], ["gamma"], ["delta"], {"cm1": "+", "cm2": "+"})
+            + _row(["epsilon"], ["zeta"], ["eta"], {"cm1": "-", "cm2": None})
+            + _row(["theta"], ["iota"], ["kappa"], None),
+            encoding="utf-8",
+        )
+        self._old_cache = os.environ.get("MODEL_MEMORY_EMBED_CACHE")
+        os.environ["MODEL_MEMORY_EMBED_CACHE"] = str(tmp / "cache.sqlite")
+        self.addCleanup(self._restore_cache)
+        self.client = connect(MONGO_URI)
+        self.addCleanup(self.client.close)
+        self.client.drop_database(DB_NAME)
+        self.addCleanup(self.client.drop_database, DB_NAME)
+
+    def _restore_cache(self) -> None:
+        if self._old_cache is None:
+            os.environ.pop("MODEL_MEMORY_EMBED_CACHE", None)
+        else:
+            os.environ["MODEL_MEMORY_EMBED_CACHE"] = self._old_cache
+
+    def _flat_config(self):
+        return load_config(
+            PROJECT_ROOT / "config" / "flat-v1.json",
+            database=DB_NAME,
+            source_path=str(self.source),
+            authored_path=str(self.authored),
+        )
+
+    def _v2_config(self):
+        return load_config(
+            PROJECT_ROOT / "config" / "mm-v2.json",
+            database=DB_NAME,
+            source_path=str(self.source),
+            authored_path=str(self.authored),
+        )
+
+    def _build_flat(self) -> None:
+        config = self._flat_config()
+        scan = scan_sources(config.source_paths)
+        write_build_meta(config, force=True)
+        run_s1(config, scan=scan)
+        with patch(
+            "mm.s2_terms.resolve_model_fingerprint",
+            return_value="sha256:test-fingerprint",
+        ):
+            run_s2(config, embedder=FakeEmbedder(), scan=scan)
+        run_s3(config, scan=scan)
+        run_s4(config, scan=scan)
+
+    def test_backfills_both_channels_and_metadata(self) -> None:
+        self._build_flat()
+        db = self.client[DB_NAME]
+        before = {
+            "chords": db.bary_memory.count_documents({"node_type": "chord"}),
+            "attestations": db.bary_attestations.count_documents({}),
+        }
+        old_sketches = {
+            doc["_id"]: unpack_vec(doc["sketch"], 4096)
+            for doc in db.bary_memory.find(
+                {"node_type": "chord"}, {"sketch": 1}
+            )
+        }
+
+        config = self._v2_config()
+        result = run_migration(config, apply=True)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["chords"]["processed"], 3)
+        self.assertTrue(result["chords"]["within_tolerance"])
+
+        meta = db.bary_meta.find_one({"_id": "build"})
+        self.assertEqual(meta["schema_version"], "mm-v2")
+        geometry_id = meta["geometry_id"]
+        self.assertTrue(geometry_id.startswith("sha256:"))
+
+        for doc in db.bary_memory.find({"node_type": "chord"}):
+            self.assertEqual(doc["sketch_profile"], BASE_SKETCH_PROFILE)
+            self.assertEqual(doc["depth"], 0)
+            self.assertEqual(doc["level"], 13)
+            self.assertEqual(doc["shape_id"], base_shape_id())
+            self.assertEqual(doc["geometry_id"], geometry_id)
+            self.assertEqual(doc["vector_status"], "ready")
+            self.assertEqual(doc["tension_vector_status"], "ready")
+            self.assertIn(doc["tension_key"], {"p,p", "m,u", "u,u"})
+
+            raw = unpack_vec(doc["sketch_raw"])
+            unit = unpack_vec(doc["sketch"])
+            np.testing.assert_allclose(
+                raw / np.float32(doc["sketch_norm"]), unit, atol=1e-5
+            )
+            np.testing.assert_allclose(
+                unit, old_sketches[doc["_id"]], atol=1e-5
+            )
+            tension = unpack_vec(doc["sketch_tension"])
+            self.assertAlmostEqual(float(np.linalg.norm(tension)), 1.0, places=5)
+            self.assertGreater(doc["sketch_tension_norm"], 0.0)
+
+        for node_type in ("term", "cm"):
+            self.assertEqual(
+                db.bary_memory.count_documents(
+                    {
+                        "node_type": node_type,
+                        "geometry_id": geometry_id,
+                        "vector_status": "ready",
+                    }
+                ),
+                db.bary_memory.count_documents({"node_type": node_type}),
+            )
+
+        self.assertEqual(
+            db.bary_memory.count_documents({"node_type": "chord"}),
+            before["chords"],
+        )
+        self.assertEqual(
+            db.bary_attestations.count_documents({}), before["attestations"]
+        )
+
+        # A second run is a no-op.
+        again = run_migration(config, apply=True)
+        self.assertEqual(again["chords"]["processed"], 0)
+        self.assertEqual(again["chords"]["written"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

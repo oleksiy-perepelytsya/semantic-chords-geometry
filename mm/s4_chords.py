@@ -19,6 +19,7 @@ from mm.config import Config, load_config
 from mm.db import BUILD_TIMEOUT_MS, connect, retry_mongo, scan_ids
 from mm.ids import attestation_id, chord_id, cm_id
 from mm.ingest import NormalizedRow, SourceScan, iter_scan, scan_sources
+from mm.meta_chords import base_channels, base_relation_fields, tension_key
 from mm.s2_terms import s2_is_running
 from mm.s3_cm import s3_is_running
 from mm.sketch import Sketch3
@@ -279,6 +280,20 @@ def run_s4(
                 f"(e.g. {preview}); run S3 first"
             )
 
+        geometry_id: str | None = None
+        if config.is_v2:
+            embedding_meta = existing_meta.get("embedding") or {}
+            mu_sha = embedding_meta.get("mu_sha")
+            if mu_sha is None:
+                raise RuntimeError(
+                    "S4 with an mm-v2 config requires embedding.mu_sha; run S2 first"
+                )
+            geometry_id = config.geometry_id(
+                model_fingerprint=embedding_meta.get("fingerprint")
+                or config.model_fingerprint,
+                mu_sha=mu_sha,
+            )
+
         stage = existing_meta.get("stages", {}).get("s4", {})
         counts = existing_meta.get("counts", {})
         chord_docs = nodes.count_documents({"node_type": "chord"})
@@ -375,22 +390,31 @@ def run_s4(
         written_chords = 0
         ops: list[UpdateOne] = []
         for cid, spec in chords.items():
-            raw = sketcher(
-                cm_vectors[spec.cm1],
-                cm_vectors[spec.bridge],
-                cm_vectors[spec.cm2],
+            if geometry_id is not None:
+                set_fields = base_channels(
+                    config,
+                    cm_vectors[spec.cm1],
+                    cm_vectors[spec.bridge],
+                    cm_vectors[spec.cm2],
+                    spec.tension,
+                )
+                set_fields.update(base_relation_fields(geometry_id))
+                set_fields["tension_key"] = tension_key(spec.tension)
+            else:
+                raw = sketcher(
+                    cm_vectors[spec.cm1],
+                    cm_vectors[spec.bridge],
+                    cm_vectors[spec.cm2],
+                )
+                set_fields = {"sketch": pack_vec(l2_normalise(raw))}
+            set_fields["theory_of_mind"] = sorted(
+                set(tom_by_chord.get(cid, ()))
             )
-            sketch = l2_normalise(raw)
             ops.append(
                 UpdateOne(
                     {"_id": cid},
                     {
-                        "$set": {
-                            "sketch": pack_vec(sketch),
-                            "theory_of_mind": sorted(
-                                set(tom_by_chord.get(cid, ()))
-                            ),
-                        },
+                        "$set": set_fields,
                         "$setOnInsert": {
                             "node_type": "chord",
                             "level": 13,
