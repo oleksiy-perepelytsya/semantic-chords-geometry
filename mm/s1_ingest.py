@@ -21,7 +21,7 @@ from mm.ingest import (
     SourceScan,
     scan_sources,
 )
-from mm.writer import writer_session
+from mm.writer import graph_session
 
 BUILD_ID = "build"
 
@@ -208,7 +208,7 @@ def main(argv: list[str] | None = None) -> int:
             source_path=args.source,
             authored_path=args.authored,
         )
-        with writer_session(config, operation="s1", dry_run=args.dry_run):
+        with graph_session(config, operation="s1", dry_run=args.dry_run):
             result = run_s1(config, dry_run=args.dry_run)
     except (ValueError, RuntimeError, FileNotFoundError, PyMongoError) as exc:
         print(f"S1 failed: {exc}", file=sys.stderr)

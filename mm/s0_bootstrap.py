@@ -12,7 +12,7 @@ from pymongo.errors import PyMongoError
 
 from mm.config import Config, load_config
 from mm.db import BUILD_TIMEOUT_MS, connect, ensure_collections
-from mm.writer import writer_session
+from mm.writer import graph_session
 
 BUILD_ID = "build"
 ZERO_COUNTS = {
@@ -220,7 +220,7 @@ def main(argv: list[str] | None = None) -> int:
             database=args.database,
             source_path=args.source,
         )
-        with writer_session(config, operation="s0", dry_run=args.dry_run):
+        with graph_session(config, operation="s0", dry_run=args.dry_run):
             result = write_build_meta(
                 config, force=args.force, dry_run=args.dry_run
             )

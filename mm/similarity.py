@@ -103,10 +103,12 @@ def evaluate_tension(
             and query.get("cm2") == cand.get("cm2")
         )
         return (1.0, True) if eligible else (0.0, False)
+    # compatible: a zero-compatibility child contributes zero to its parent's
+    # additive score; it does not disqualify the whole candidate (plan §6.3).
     k = axis_compatible(query.get("cm1"), cand.get("cm1")) * axis_compatible(
         query.get("cm2"), cand.get("cm2")
     )
-    return k, k > 0.0
+    return k, True
 
 
 def role_additive(

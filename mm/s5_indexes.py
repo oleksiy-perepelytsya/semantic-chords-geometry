@@ -18,15 +18,26 @@ from pymongo.errors import PyMongoError
 
 from mm.config import PROJECT_ROOT, Config, load_config
 from mm.db import BUILD_TIMEOUT_MS, connect, scan_ids
-from mm.ids import attestation_id, base_shape_id, chord_id, cm_id
+from mm.ids import (
+    attestation_id,
+    base_shape_id,
+    chord_id,
+    cm_id,
+    meta_attestation_id,
+    meta_chord_id,
+)
 from mm.ingest import iter_scan, scan_sources
-from mm.meta_chords import BASE_SKETCH_PROFILE, BASE_TENSION_SKETCH_PROFILE
+from mm.meta_chords import (
+    BASE_SKETCH_PROFILE,
+    BASE_TENSION_SKETCH_PROFILE,
+    relation_level,
+)
 from mm.s2_terms import s2_is_running
 from mm.s3_cm import centroid, s3_is_running
 from mm.s4_chords import s4_is_running
 from mm.sketch import Sketch3
 from mm.vectors import VECTOR_SUBTYPE, l2_normalise, unpack_vec
-from mm.writer import writer_session
+from mm.writer import graph_session
 
 BUILD_ID = "build"
 DEFAULT_REPORT = PROJECT_ROOT / "reports" / "build-report.md"
@@ -583,30 +594,49 @@ def validate_referential(
     chord_ids = {doc["_id"] for doc in chord_docs}
     used_cms: set[str] = set()
     bad_chord_refs: list[Any] = []
-    chord_n_attest = {doc["_id"]: int(doc.get("n_attest", 0)) for doc in chord_docs}
+    n_attest_by_id: dict[Any, int] = {}
     for doc in chord_docs:
+        n_attest_by_id[doc["_id"]] = int(doc.get("n_attest", 0))
         for role in ("cm1", "bridge", "cm2"):
             cm = doc.get(role)
             used_cms.add(cm)
             if cm not in cm_ids:
                 bad_chord_refs.append({"chord": doc["_id"], "role": role, "cm": cm})
 
+    meta_docs = list(
+        nodes.find(
+            {"node_type": "meta_chord"},
+            {"cm1": 1, "bridge": 1, "cm2": 1, "n_attest": 1},
+        )
+    )
+    meta_ids = {doc["_id"] for doc in meta_docs}
+    bad_meta_refs: list[Any] = []
+    for doc in meta_docs:
+        n_attest_by_id[doc["_id"]] = int(doc.get("n_attest", 0))
+        for role in ("cm1", "bridge", "cm2"):
+            child = doc.get(role)
+            if child not in chord_ids and child not in meta_ids:
+                bad_meta_refs.append(
+                    {"meta": doc["_id"], "role": role, "child": child}
+                )
+    valid_targets = chord_ids | meta_ids
+
     attestation_count = 0
     bad_att_refs: list[Any] = []
-    counts_by_chord: Counter[str] = Counter()
+    counts_by_target: Counter[str] = Counter()
     att_keys: set[tuple[Any, Any]] = set()
     duplicate_att_keys = 0
     bad_file_sha = 0
     source_lines: set[int] = set()
     for doc in attestations.find(
-        {}, {"chord": 1, "file_sha": 1, "source_line": 1}
+        {}, {"chord": 1, "object_id": 1, "file_sha": 1, "source_line": 1}
     ):
         attestation_count += 1
-        chord = doc.get("chord")
-        if chord not in chord_ids:
-            bad_att_refs.append({"attestation": doc["_id"], "chord": chord})
+        target = doc.get("chord") or doc.get("object_id")
+        if target not in valid_targets:
+            bad_att_refs.append({"attestation": doc["_id"], "target": target})
         else:
-            counts_by_chord[chord] += 1
+            counts_by_target[target] += 1
         if doc.get("file_sha") not in allowed_shas:
             bad_file_sha += 1
         key = (doc.get("file_sha"), doc.get("source_line"))
@@ -618,12 +648,12 @@ def validate_referential(
             source_lines.add(line)
 
     missing_attestations = sorted(
-        chord for chord in chord_ids if counts_by_chord.get(chord, 0) < 1
+        target for target in valid_targets if counts_by_target.get(target, 0) < 1
     )
     n_attest_mismatches = [
-        chord
-        for chord, expected in chord_n_attest.items()
-        if counts_by_chord.get(chord, 0) != expected
+        target
+        for target, expected in n_attest_by_id.items()
+        if counts_by_target.get(target, 0) != expected
     ]
     unused_terms = sorted(term_ids - used_terms)
     unused_cms = sorted(cm_ids - used_cms)
@@ -631,6 +661,7 @@ def validate_referential(
     ok = not (
         bad_cm_terms
         or bad_chord_refs
+        or bad_meta_refs
         or bad_att_refs
         or missing_attestations
         or n_attest_mismatches
@@ -646,11 +677,14 @@ def validate_referential(
         "term_ids": len(term_ids),
         "cm_ids": len(cm_ids),
         "chord_ids": len(chord_ids),
+        "meta_ids": len(meta_ids),
         "attestations": attestation_count,
         "bad_cm_terms": bad_cm_terms[:10],
         "bad_cm_term_count": len(bad_cm_terms),
         "bad_chord_refs": bad_chord_refs[:10],
         "bad_chord_ref_count": len(bad_chord_refs),
+        "bad_meta_refs": bad_meta_refs[:10],
+        "bad_meta_ref_count": len(bad_meta_refs),
         "bad_att_refs": bad_att_refs[:10],
         "bad_att_ref_count": len(bad_att_refs),
         "missing_attestations": missing_attestations[:10],
@@ -697,11 +731,29 @@ def validate_identity(config: Config, db: Any) -> dict[str, Any]:
         ):
             bad_chords.append(doc["_id"])
 
+    meta_map: dict[str, dict[str, Any]] = {}
+    bad_metas: list[str] = []
+    for doc in nodes.find(
+        {"node_type": "meta_chord"},
+        {"cm1": 1, "bridge": 1, "cm2": 1, "tension": 1, "depth": 1, "level": 1},
+    ):
+        meta_map[doc["_id"]] = doc
+        expected = meta_chord_id(
+            doc["cm1"], doc["bridge"], doc["cm2"], doc["tension"]
+        )
+        if expected != doc["_id"]:
+            bad_metas.append(doc["_id"])
+            continue
+        if int(doc.get("level", 0)) != relation_level(int(doc.get("depth", 0))):
+            bad_metas.append(doc["_id"])
+
     bad_attestations: list[str] = []
     for doc in attestations.find(
         {},
         {
             "chord": 1,
+            "object_id": 1,
+            "object_type": 1,
             "file_sha": 1,
             "source_line": 1,
             "tension_status": 1,
@@ -709,7 +761,19 @@ def validate_identity(config: Config, db: Any) -> dict[str, Any]:
             "source_level": 1,
         },
     ):
-        chord = chord_map.get(doc.get("chord"))
+        if doc.get("object_type") == "meta_chord" or (
+            doc.get("chord") is None and doc.get("object_id") in meta_map
+        ):
+            expected = meta_attestation_id(
+                file_sha=doc["file_sha"],
+                source_line=doc["source_line"],
+                meta_chord=doc["object_id"],
+                tension_status=doc["tension_status"],
+            )
+            if expected != doc["_id"] or doc["object_id"] not in meta_map:
+                bad_attestations.append(doc["_id"])
+            continue
+        chord = chord_map.get(doc.get("chord") or doc.get("object_id"))
         if chord is None:
             bad_attestations.append(doc["_id"])
             continue
@@ -728,11 +792,16 @@ def validate_identity(config: Config, db: Any) -> dict[str, Any]:
             bad_attestations.append(doc["_id"])
 
     return {
-        "ok": not bad_cms and not bad_chords and not bad_attestations,
+        "ok": not bad_cms
+        and not bad_chords
+        and not bad_metas
+        and not bad_attestations,
         "bad_cm_ids": bad_cms[:10],
         "bad_cm_count": len(bad_cms),
         "bad_chord_ids": bad_chords[:10],
         "bad_chord_count": len(bad_chords),
+        "bad_meta_ids": bad_metas[:10],
+        "bad_meta_count": len(bad_metas),
         "bad_att_ids": bad_attestations[:10],
         "bad_att_count": len(bad_attestations),
     }
@@ -1518,7 +1587,7 @@ def run_s5(
                 for doc in index_info["vector"]["indexes"]
                 if doc.get("status") == "READY" or doc.get("queryable")
             }
-            ann_ready = required.issubset(ready)
+            ann_ready = required.issubset(ready) and bool(validation["ok"])
             db[config.mongo.meta].update_one(
                 {"_id": BUILD_ID},
                 {
@@ -1608,7 +1677,7 @@ def main(argv: list[str] | None = None) -> int:
             source_path=args.source,
             authored_path=args.authored,
         )
-        with writer_session(config, operation="s5", dry_run=args.dry_run):
+        with graph_session(config, operation="s5", dry_run=args.dry_run):
             result = run_s5(
                 config,
                 dry_run=args.dry_run,

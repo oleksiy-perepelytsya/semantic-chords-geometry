@@ -52,6 +52,7 @@ class FingerprintCacheTests(unittest.TestCase):
                 dim=8,
                 model_fingerprint=FP_A,
                 adopt_existing=True,
+                adoption_provenance="operator:test",
             ) as cache:
                 self.assertEqual(cache.adopted, 1)
                 found = cache.get_many(["alpha"])

@@ -25,7 +25,7 @@ from mm.embed import (
 from mm.ids import term_id
 from mm.ingest import SourceScan, iter_scan, scan_sources
 from mm.vectors import l2_normalise, pack_vec, unpack_vec, vector_sha
-from mm.writer import writer_session
+from mm.writer import graph_session
 
 BUILD_ID = "build"
 PROGRESS_EVERY_BATCHES = 5
@@ -66,7 +66,12 @@ def _term_document(norm: str, vector: np.ndarray) -> dict[str, Any]:
 
 
 def _cache_for(
-    config: Config, *, read_only: bool, fingerprint: str | None = None
+    config: Config,
+    *,
+    read_only: bool,
+    fingerprint: str | None = None,
+    adopt: bool = False,
+    provenance: str | None = None,
 ) -> EmbeddingCache:
     return EmbeddingCache(
         config.embedding_cache_path,
@@ -74,7 +79,8 @@ def _cache_for(
         dim=int(config.embedding["d"]),
         read_only=read_only,
         model_fingerprint=fingerprint,
-        adopt_existing=not read_only,
+        adopt_existing=adopt,
+        adoption_provenance=provenance,
     )
 
 
@@ -183,6 +189,7 @@ def run_s2(
     dry_run: bool = False,
     force: bool = False,
     recenter: bool = False,
+    adopt_cache: bool = False,
     embedder: Embedder | None = None,
     scan: SourceScan | None = None,
 ) -> dict[str, Any]:
@@ -239,7 +246,15 @@ def run_s2(
             raise RuntimeError("bary_meta build document missing; run S0 first")
 
         cache = _cache_for(
-            config, read_only=False, fingerprint=fingerprint
+            config,
+            read_only=False,
+            fingerprint=fingerprint,
+            adopt=adopt_cache,
+            provenance=(
+                f"operator:adopt-existing-cache@{fingerprint}"
+                if adopt_cache and fingerprint
+                else None
+            ),
         )
         if embedder is None:
             embedder = _embedder_for(config)
@@ -260,6 +275,17 @@ def run_s2(
         target_terms = sorted(
             set(terms) | (retained_terms if do_recenter else set())
         )
+        if recenter:
+            # A partial snapshot must not recenter: retained objects outside the
+            # source would stay on the old centring. Full regeneration is a
+            # separate, dependency-ordered operation.
+            retained_only = retained_terms - set(terms)
+            if retained_only:
+                raise RuntimeError(
+                    f"recenter requires a full snapshot; {len(retained_only)} "
+                    "retained terms are absent from the source. Run a full "
+                    "regeneration instead."
+                )
 
         vectors = cache.get_many(terms)
         missing = [term for term in terms if term not in vectors]
@@ -436,6 +462,11 @@ def run_s2(
                     "embedding.fingerprint": fingerprint,
                     "embedding.dimensions": dim,
                     "embedding.cache_adopted": cache.adopted,
+                    "embedding.cache_adoption_provenance": (
+                        f"operator:adopt-existing-cache@{fingerprint}"
+                        if adopt_cache and fingerprint
+                        else None
+                    ),
                     "embedding.term_count": final_count,
                     "stages.s2": stage_doc,
                     "stages.s3": {
@@ -508,6 +539,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Recompute mu over every retained term and re-center them.",
     )
+    parser.add_argument(
+        "--adopt-cache",
+        action="store_true",
+        help="Adopt alias-only cache rows under the resolved fingerprint "
+        "(requires explicit provenance; records it in bary_meta).",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -518,12 +555,13 @@ def main(argv: list[str] | None = None) -> int:
             source_path=args.source,
             authored_path=args.authored,
         )
-        with writer_session(config, operation="s2", dry_run=args.dry_run):
+        with graph_session(config, operation="s2", dry_run=args.dry_run):
             result = run_s2(
                 config,
                 dry_run=args.dry_run,
                 force=args.force,
                 recenter=args.recenter,
+                adopt_cache=args.adopt_cache,
             )
     except (ValueError, RuntimeError, FileNotFoundError, PyMongoError) as exc:
         print(f"S2 failed: {exc}", file=sys.stderr)

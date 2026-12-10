@@ -14,6 +14,7 @@ from mm.ids import base_shape_id
 from mm.similarity import (
     BRIDGE_ONLY,
     DEFAULT_WEIGHTS,
+    EXACT_STATE,
     IGNORE,
     ROLE_ADDITIVE,
     SCORE_VERSION,
@@ -222,19 +223,27 @@ def _role_exact_ids(nodes: Any, node_type: str, refs: Iterable[str]) -> set[str]
 def hybrid_candidate_ids(
     config: Any,
     nodes: Any,
+    reader: MongoRelationReader,
     qref: RelationRef,
     geometry_id: str,
     *,
     query_sketch: np.ndarray | None = None,
     query_tension_sketch: np.ndarray | None = None,
     tension_specified: bool = False,
-    cm_vectors: dict[str, np.ndarray] | None = None,
+    include_tension_channel: bool = True,
     ann_search: Any | None = None,
 ) -> dict[str, Any]:
-    """Union of ANN and role-expansion candidates for the hybrid path (§7.2)."""
-    ann = ann_search or (lambda index, path, vector, k, filt: _mongo_ann(
-        nodes, index, path, vector, k, filt
-    ))
+    """Union of ANN and role-expansion candidates for the hybrid path (§7.2).
+
+    Role expansion is performed per role through that role's index, and for a
+    meta-chord each child is expanded through recursively scored/sketched
+    neighbours in the corresponding parent role.
+    """
+    ann = ann_search or (
+        lambda index, path, vector, k, filt: _mongo_ann(
+            nodes, index, path, vector, k, filt
+        )
+    )
     node_type = qref.node_type
     sources: dict[str, int] = {}
     ids: set[str] = set()
@@ -260,7 +269,7 @@ def hybrid_candidate_ids(
                 },
             ),
         )
-    if tension_specified and query_tension_sketch is not None:
+    if include_tension_channel and tension_specified and query_tension_sketch is not None:
         _add(
             "tension_ann",
             ann(
@@ -280,33 +289,63 @@ def hybrid_candidate_ids(
     refs = (qref.cm1, qref.bridge, qref.cm2)
     _add("role_exact", _role_exact_ids(nodes, node_type, refs))
 
-    if not qref.is_meta and cm_vectors:
-        cm_ids: set[str] = set()
-        for ref in refs:
-            vector = cm_vectors.get(ref)
+    if qref.is_meta:
+        # Expand each query child through its own neighbours in the same role.
+        expanded: set[str] = set()
+        for role in ("cm1", "bridge", "cm2"):
+            child = reader.get_node(getattr(qref, role))
+            if child is None:
+                continue
+            child_sketch = reader.unit(child.id, "sketch") if child.id else None
+            if child_sketch is None:
+                continue
+            neighbours = ann(
+                SKETCH_V2_INDEX,
+                "sketch",
+                child_sketch,
+                int(config.child_candidates_per_role),
+                {
+                    "node_type": child.node_type,
+                    "shape_id": child.shape_id,
+                    "geometry_id": geometry_id,
+                    "vector_status": "ready",
+                },
+            )
+            if not neighbours:
+                continue
+            for doc in nodes.find(
+                {"node_type": node_type, role: {"$in": list(neighbours)}},
+                {"_id": 1},
+            ):
+                expanded.add(str(doc["_id"]))
+        sources["child_neighbour_expand"] = len(expanded)
+        ids.update(expanded)
+    else:
+        # Expand per role through the corresponding chord role index.
+        expanded = set()
+        for role in ("cm1", "bridge", "cm2"):
+            vector = reader.cm_map().get(getattr(qref, role))
             if vector is None:
                 continue
-            cm_ids.update(
-                ann(
-                    VECTOR_V2_INDEX,
-                    "vector",
-                    vector,
-                    int(config.cm_candidates_per_role),
-                    {
-                        "node_type": "cm",
-                        "geometry_id": geometry_id,
-                        "vector_status": "ready",
-                    },
-                )
+            cm_ids = ann(
+                VECTOR_V2_INDEX,
+                "vector",
+                vector,
+                int(config.cm_candidates_per_role),
+                {
+                    "node_type": "cm",
+                    "geometry_id": geometry_id,
+                    "vector_status": "ready",
+                },
             )
-        if cm_ids:
-            for role in ("cm1", "bridge", "cm2"):
-                for doc in nodes.find(
-                    {"node_type": node_type, role: {"$in": sorted(cm_ids)}},
-                    {"_id": 1},
-                ):
-                    ids.add(str(doc["_id"]))
-        sources["cm_neighbour_expand"] = len(ids)
+            if not cm_ids:
+                continue
+            for doc in nodes.find(
+                {"node_type": node_type, role: {"$in": list(cm_ids)}}, {"_id": 1}
+            ):
+                expanded.add(str(doc["_id"]))
+        sources["cm_neighbour_expand"] = len(expanded)
+        ids.update(expanded)
 
     union_before_cap = len(ids)
     cap = int(config.candidate_id_cap)
@@ -350,7 +389,9 @@ def exact_rank_structural(
         if not result.eligible:
             continue
         if score_mode == BRIDGE_ONLY:
-            score = _bridge_only_score(reader, query, ref, tension_mode)
+            score = _bridge_only_score(
+                reader, query, ref, tension_mode, scorer
+            )
         else:
             score = result.score
         if score > 0.0:
@@ -374,13 +415,49 @@ def _root_k(
     return evaluate_tension(tension_mode, query, candidate)[0]
 
 
+def _exact_state_ok(
+    query: RelationRef,
+    candidate: RelationRef,
+    reader: MongoRelationReader,
+    depth: int = 0,
+) -> bool:
+    """Complete recursive tension equality for ``exact_state`` (plan §6.3)."""
+    if depth > 64 or query.shape_id != candidate.shape_id or query.is_meta != candidate.is_meta:
+        return False
+    if query.tension is not None:
+        cand = candidate.tension or {"cm1": None, "cm2": None}
+        if (
+            query.tension.get("cm1") != cand.get("cm1")
+            or query.tension.get("cm2") != cand.get("cm2")
+        ):
+            return False
+    if query.is_meta:
+        for role in ("cm1", "bridge", "cm2"):
+            child_q = reader.get_node(getattr(query, role))
+            child_c = reader.get_node(getattr(candidate, role))
+            if child_q is None or child_c is None:
+                return False
+            if not _exact_state_ok(child_q, child_c, reader, depth + 1):
+                return False
+    return True
+
+
 def _bridge_only_score(
     reader: MongoRelationReader,
     query: RelationRef,
     candidate: RelationRef,
     tension_mode: str,
+    scorer: RelationScorer,
 ) -> float:
     k = _root_k(tension_mode, query.tension, candidate.tension)
+    if query.is_meta:
+        # The bridge of a meta-chord is a child relation, scored recursively.
+        child_q = reader.get_node(query.bridge)
+        child_c = reader.get_node(candidate.bridge)
+        if child_q is None or child_c is None:
+            return 0.0
+        child = scorer.score(child_q, child_c)
+        return (k * child.score) if child.eligible else 0.0
     bridge = min(max(reader.cm_cosine(query.bridge, candidate.bridge), 0.0), 1.0)
     return k * bridge
 
@@ -415,6 +492,8 @@ def exact_rank_geometric(
 
     ranked: list[dict[str, Any]] = []
     for ref in refs:
+        if tension_mode == EXACT_STATE and not _exact_state_ok(query, ref, reader):
+            continue
         pairs += 1
         components: dict[str, Any] = {}
         if score_mode in (TENSOR_PRODUCT, TENSION_FACTOR_PRODUCT):
@@ -434,15 +513,17 @@ def exact_rank_geometric(
                 continue
             score = float(np.dot(query_unit, candidate_unit))
             components = {"sketch_cosine": score}
-        if score > 0.0:
-            ranked.append(
-                {
-                    "id": ref.id,
-                    "score": score,
-                    "eligible": True,
-                    "components": components,
-                }
-            )
+        # Nonpositive scores are returned; the service filters them unless
+        # include_nonpositive is requested (product/sketch baselines may be
+        # negative or zero).
+        ranked.append(
+            {
+                "id": ref.id,
+                "score": score,
+                "eligible": True,
+                "components": components,
+            }
+        )
     ranked.sort(key=lambda item: (-item["score"], str(item["id"])))
     return ranked, pairs
 
@@ -481,13 +562,17 @@ def _cm_view(nodes: Any, cm_id: str, cache: dict[str, dict[str, Any]]) -> dict[s
     return view
 
 
-def get_relation_view(nodes: Any, relation_id: str, *, expand_depth: int = 0) -> dict[str, Any] | None:
+def get_relation_view(nodes: Any, relation_id: str, *, expand_depth: int = 0, _seen: set[str] | None = None) -> dict[str, Any] | None:
     doc = nodes.find_one(
         {"_id": relation_id, "node_type": {"$in": list(RELATION_TYPES)}},
         REL_PROJECTION,
     )
     if doc is None:
         return None
+    seen = _seen if _seen is not None else set()
+    if relation_id in seen or expand_depth < 0:
+        return {"id": relation_id, "node_type": doc.get("node_type"), "cycle": True}
+    seen = seen | {relation_id}
     cm_cache: dict[str, dict[str, Any]] = {}
     node_type = doc["node_type"]
     view: dict[str, Any] = {
@@ -506,9 +591,13 @@ def get_relation_view(nodes: Any, relation_id: str, *, expand_depth: int = 0) ->
         view["bridge"] = _cm_view(nodes, doc["bridge"], cm_cache)
         view["cm2"] = _cm_view(nodes, doc["cm2"], cm_cache)
     else:
-        view["cm1"] = get_relation_view(nodes, doc["cm1"]) if expand_depth > 0 else doc["cm1"]
-        view["bridge"] = get_relation_view(nodes, doc["bridge"]) if expand_depth > 0 else doc["bridge"]
-        view["cm2"] = get_relation_view(nodes, doc["cm2"]) if expand_depth > 0 else doc["cm2"]
+        view["cm1_id"] = doc["cm1"]
+        view["bridge_id"] = doc["bridge"]
+        view["cm2_id"] = doc["cm2"]
+        if expand_depth > 0:
+            view["cm1"] = get_relation_view(nodes, doc["cm1"], expand_depth=expand_depth - 1, _seen=seen)
+            view["bridge"] = get_relation_view(nodes, doc["bridge"], expand_depth=expand_depth - 1, _seen=seen)
+            view["cm2"] = get_relation_view(nodes, doc["cm2"], expand_depth=expand_depth - 1, _seen=seen)
     return view
 
 
@@ -516,20 +605,23 @@ def parents(
     nodes: Any, relation_id: str, *, role: str | None = None, limit: int = 50
 ) -> list[dict[str, Any]]:
     roles = [role] if role in ("cm1", "bridge", "cm2") else ["cm1", "bridge", "cm2"]
-    found: dict[str, dict[str, Any]] = {}
+    results: list[dict[str, Any]] = []
     for field in roles:
         for doc in nodes.find(
             {"node_type": "meta_chord", field: relation_id},
             REL_PROJECTION,
         ).limit(limit):
-            found[doc["_id"]] = {
-                "id": doc["_id"],
-                "role": field,
-                "depth": int(doc.get("depth", 0)),
-                "level": int(doc.get("level", 0)),
-                "tension": doc.get("tension"),
-            }
-    return sorted(found.values(), key=lambda item: (item["id"], item["role"]))[:limit]
+            results.append(
+                {
+                    "id": doc["_id"],
+                    "role": field,
+                    "depth": int(doc.get("depth", 0)),
+                    "level": int(doc.get("level", 0)),
+                    "tension": doc.get("tension"),
+                }
+            )
+    results.sort(key=lambda item: (item["id"], item["role"]))
+    return results[:limit]
 
 
 def expand_relation(
@@ -539,38 +631,58 @@ def expand_relation(
     max_depth: int = 2,
     max_nodes: int = 200,
 ) -> dict[str, Any]:
-    """BFS over the authoritative hierarchy references (§4.4)."""
+    """BFS over the authoritative hierarchy references (§4.4).
+
+    Retains every ordered reference and role occurrence, and reports both
+    node-count and depth truncation explicitly.
+    """
     objects: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    frontier: list[tuple[str, int, str]] = [(relation_id, 0, "root")]
     truncated = False
-    frontier = [(relation_id, 0, "root")]
+    depth_limited = False
     while frontier:
         current, depth, role = frontier.pop(0)
         if current in objects:
+            # Repeated shared child: keep the additional role occurrence.
+            objects[current]["roles"].append(role)
             continue
+        if len(objects) >= max_nodes:
+            truncated = True
+            break
         doc = nodes.find_one(
             {"_id": current, "node_type": {"$in": list(RELATION_TYPES)}},
             REL_PROJECTION,
         )
         if doc is None:
             continue
-        if len(objects) >= max_nodes:
-            truncated = True
-            break
         objects[current] = {
             "id": current,
             "node_type": doc["node_type"],
             "depth": int(doc.get("depth", 0)),
             "level": int(doc.get("level", 0)),
             "role": role,
+            "roles": [role],
+            "refs": {
+                "cm1": doc.get("cm1"),
+                "bridge": doc.get("bridge"),
+                "cm2": doc.get("cm2"),
+            },
             "tension": doc.get("tension"),
         }
-        if doc["node_type"] == "meta_chord" and depth < max_depth:
-            for child_role in ("cm1", "bridge", "cm2"):
-                frontier.append((doc[child_role], depth + 1, child_role))
+        order.append(current)
+        if doc["node_type"] == "meta_chord":
+            if depth < max_depth:
+                for child_role in ("cm1", "bridge", "cm2"):
+                    frontier.append((doc[child_role], depth + 1, child_role))
+            elif depth == max_depth:
+                depth_limited = True
     return {
         "root": relation_id,
+        "order": order,
         "objects_by_id": objects,
         "truncated": truncated,
+        "depth_limited": depth_limited,
         "max_depth": max_depth,
         "max_nodes": max_nodes,
     }

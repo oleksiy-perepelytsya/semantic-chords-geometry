@@ -20,7 +20,7 @@ from mm.ids import cm_id, term_id
 from mm.ingest import SourceScan, iter_scan, scan_sources
 from mm.s2_terms import s2_is_running
 from mm.vectors import VECTOR_SUBTYPE, l2_normalise, pack_vec, unpack_vec
-from mm.writer import writer_session
+from mm.writer import graph_session
 
 BUILD_ID = "build"
 WRITE_BATCH_SIZE = 500
@@ -397,7 +397,7 @@ def main(argv: list[str] | None = None) -> int:
             source_path=args.source,
             authored_path=args.authored,
         )
-        with writer_session(config, operation="s3", dry_run=args.dry_run):
+        with graph_session(config, operation="s3", dry_run=args.dry_run):
             result = run_s3(config, dry_run=args.dry_run, force=args.force)
     except (ValueError, RuntimeError, FileNotFoundError, PyMongoError) as exc:
         print(f"S3 failed: {exc}", file=sys.stderr)

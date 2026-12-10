@@ -302,6 +302,16 @@ class MigrateV2IntegrationTests(unittest.TestCase):
         run_meta_import(config, path=path, apply=True)
         self.assertEqual(db.bary_attestations.count_documents({}), before)
 
+        # The per-file manifest is persisted.
+        import hashlib as _hashlib
+
+        file_sha = _hashlib.sha256(path.read_bytes()).hexdigest()
+        meta_doc = db.bary_meta.find_one({"_id": "build"})
+        self.assertIn(
+            file_sha[:12],
+            meta_doc["migrations"]["meta_import"]["manifests"],
+        )
+
     def test_recursive_meta_import_and_depth_limit(self) -> None:
         self._build_flat()
         config = self._v2_config()
@@ -378,6 +388,18 @@ class MigrateV2IntegrationTests(unittest.TestCase):
         # Repeated reference in two roles is role-distinct, not a cycle.
         repeated = meta_chord_id(chords[0], chords[0], chords[2], plus)
         self.assertIsNotNone(db.bary_memory.find_one({"_id": repeated}))
+
+        # S5 accepts typed meta attestations and both profiles.
+        s5 = run_s5(
+            config,
+            validate_only=True,
+            skip_vector=True,
+            report_path=Path(self.tmp.name) / "rec-report.md",
+            json_report_path=Path(self.tmp.name) / "rec-report.json",
+        )
+        self.assertTrue(s5["ok"], s5["validation"]["sections"])
+        self.assertTrue(s5["validation"]["sections"]["referential"]["ok"])
+        self.assertTrue(s5["validation"]["sections"]["identity"]["ok"])
 
         service = ContextSearchService(config, client=self.client)
         try:

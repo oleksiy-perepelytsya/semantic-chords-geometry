@@ -719,16 +719,26 @@ class ContextSearchService:
         views: dict[str, dict[str, Any]] = {}
         for chord in chord_list:
             chord_id = str(chord["_id"])
+            node_type = chord.get("node_type", "chord")
+            if node_type == "meta_chord":
+                roles = {
+                    role: {"id": chord.get(role)} for role in CHORD_ROLES
+                }
+            else:
+                roles = {
+                    role: cm_views.get(str(chord.get(role)))
+                    for role in CHORD_ROLES
+                }
             view = {
                 "id": chord_id,
-                "node_type": chord.get("node_type", "chord"),
+                "node_type": node_type,
                 "level": chord.get("level", 13),
                 "depth": chord.get("depth"),
                 "shape_id": chord.get("shape_id"),
                 "tension_key": chord.get("tension_key"),
-                "cm1": cm_views.get(str(chord.get("cm1"))),
-                "bridge": cm_views.get(str(chord.get("bridge"))),
-                "cm2": cm_views.get(str(chord.get("cm2"))),
+                "cm1": roles["cm1"],
+                "bridge": roles["bridge"],
+                "cm2": roles["cm2"],
                 "tension": chord.get("tension"),
                 "theory_of_mind": list(chord.get("theory_of_mind") or []),
                 "n_attest": chord.get("n_attest", 0),
@@ -892,17 +902,27 @@ class ContextSearchService:
         doc = self.meta.find_one({"_id": BUILD_ID}, {"geometry_id": 1})
         return (doc or {}).get("geometry_id")
 
+    def _ann_ready(self) -> bool:
+        doc = self.meta.find_one({"_id": BUILD_ID}, {"ann_ready": 1})
+        return bool((doc or {}).get("ann_ready", False))
+
     def _resolve_tension_mode(
         self,
         score_mode: str,
         requested: str,
         query_tension: dict[str, Any] | None,
+        *,
+        is_meta: bool = False,
     ) -> str:
         if requested and requested != "auto":
             mode = requested
         elif score_mode in (TENSOR_PRODUCT, SKETCH_COSINE):
             mode = IGNORE
         elif score_mode in (TENSION_FACTOR_PRODUCT, TENSION_SKETCH_COSINE):
+            mode = COMPATIBLE
+        elif is_meta:
+            # Omitted tension on a meta query keeps compatible semantics with a
+            # root presence mask (root K=1); descendant tensions participate.
             mode = COMPATIBLE
         elif query_tension is None:
             mode = IGNORE
@@ -1104,7 +1124,7 @@ class ContextSearchService:
                 "bridge_only, or sketch_cosine"
             )
         mode = self._resolve_tension_mode(
-            score_mode, tension_mode, qref.tension
+            score_mode, tension_mode, qref.tension, is_meta=qref.is_meta
         )
         node_type = qref.node_type
         eligible = count_candidates(
@@ -1132,15 +1152,21 @@ class ContextSearchService:
             )
             resolved_execution = "exact"
         else:
+            if not self._ann_ready():
+                raise RelationSearchError(
+                    "hybrid_unavailable: v2 ANN indexes are not validated "
+                    "(ann_ready is false); install indexes via S5 or use exact"
+                )
             candidates = hybrid_candidate_ids(
                 self.config,
                 self.nodes,
+                reader,
                 qref,
                 geometry_id,
                 query_sketch=query_units.get("sketch"),
                 query_tension_sketch=query_units.get("sketch_tension"),
                 tension_specified=qref.tension is not None,
-                cm_vectors=None if qref.is_meta else reader.cm_map(),
+                include_tension_channel=mode != IGNORE,
             )
             if candidates["truncated"]:
                 raise RelationSearchError(

@@ -117,6 +117,7 @@ mcp = FastMCP(
 
 _service: ContextSearchService | None = None
 _service_lock = threading.Lock()
+_config_path: str | None = os.environ.get("MODEL_MEMORY_CONFIG")
 
 
 def _get_service() -> ContextSearchService:
@@ -124,7 +125,7 @@ def _get_service() -> ContextSearchService:
     if _service is None:
         with _service_lock:
             if _service is None:
-                _service = ContextSearchService(load_config())
+                _service = ContextSearchService(load_config(_config_path))
     return _service
 
 
@@ -569,7 +570,16 @@ if __name__ == "__main__":
     parser.add_argument(
         "--port", type=int, default=8001, help="HTTP port (default: 8001)."
     )
+    parser.add_argument(
+        "--config",
+        default=None,
+        help="Build config JSON to serve (e.g. config/mm-v2.json). "
+        "Defaults to MODEL_MEMORY_CONFIG or config/flat-v1.json.",
+    )
     args = parser.parse_args()
+
+    if args.config:
+        _config_path = args.config
 
     if args.transport in ("sse", "streamable-http"):
         import uvicorn

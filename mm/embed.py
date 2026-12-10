@@ -202,6 +202,7 @@ class EmbeddingCache:
         read_only: bool = False,
         model_fingerprint: str | None = None,
         adopt_existing: bool = False,
+        adoption_provenance: str | None = None,
     ) -> None:
         self.path = Path(path)
         self.model = model
@@ -211,6 +212,12 @@ class EmbeddingCache:
         self.adopted = 0
         self.connection: sqlite3.Connection | None = None
         self._has_fingerprint = False
+
+        if adopt_existing and not adoption_provenance:
+            raise ValueError(
+                "cache adoption requires explicit provenance; an alias digest "
+                "alone does not verify which model produced existing vectors"
+            )
 
         if read_only and not self.path.exists():
             return
@@ -240,20 +247,48 @@ class EmbeddingCache:
                 self.connection.commit()
             self._has_fingerprint = True
             if model_fingerprint and adopt_existing:
-                cursor = self.connection.execute(
-                    """
-                    UPDATE term_vectors SET fingerprint = ?
-                    WHERE model = ? AND dim = ?
-                      AND (fingerprint IS NULL OR fingerprint = '')
-                    """,
-                    (model_fingerprint, model, dim),
-                )
-                self.connection.commit()
-                self.adopted = max(int(cursor.rowcount or 0), 0)
+                self.adopted = self._adopt(adoption_provenance)
         else:
             uri = f"file:{self.path.as_posix()}?mode=ro"
             self.connection = sqlite3.connect(uri, uri=True)
             self._has_fingerprint = self._column_exists("fingerprint")
+
+    def _adopt(self, provenance: str) -> int:
+        """Re-key alias-only rows under the resolved fingerprint.
+
+        Rewriting the key (which now includes the fingerprint) keeps distinct
+        model generations from colliding in one cache.  The caller must have
+        recorded ``provenance`` for why the existing vectors are trusted.
+        """
+        if self.connection is None:
+            return 0
+        rows = self.connection.execute(
+            """
+            SELECT key, norm, vector, updated_at FROM term_vectors
+            WHERE model = ? AND dim = ?
+              AND (fingerprint IS NULL OR fingerprint = '')
+            """,
+            (self.model, self.dim),
+        ).fetchall()
+        adopted = 0
+        for old_key, norm, blob, updated_at in rows:
+            new_key = self._key(norm)
+            self.connection.execute(
+                """
+                INSERT OR REPLACE INTO term_vectors
+                  (key, norm, model, dim, vector, updated_at, fingerprint)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (new_key, norm, self.model, self.dim, blob, updated_at, self.model_fingerprint),
+            )
+            if new_key != old_key:
+                self.connection.execute(
+                    "DELETE FROM term_vectors WHERE key = ?", (old_key,)
+                )
+            adopted += 1
+        if adopted:
+            self.connection.commit()
+        return adopted
 
     def _column_exists(self, name: str) -> bool:
         if self.connection is None:
@@ -269,9 +304,11 @@ class EmbeddingCache:
         return "", []
 
     def _key(self, norm: str) -> str:
-        return hashlib.sha256(
-            self.model.encode("utf-8") + b"\0" + norm.encode("utf-8")
-        ).hexdigest()
+        payload = self.model.encode("utf-8") + b"\0"
+        if self.model_fingerprint:
+            payload += self.model_fingerprint.encode("utf-8") + b"\0"
+        payload += norm.encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()
 
     def get_many(self, norms: Sequence[str]) -> dict[str, np.ndarray]:
         if self.connection is None or not norms:

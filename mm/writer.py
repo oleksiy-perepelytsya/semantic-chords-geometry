@@ -28,6 +28,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, TextIO
 
+from mm.db import BUILD_TIMEOUT_MS, connect
+
 BUILD_ID = "build"
 
 READY = "ready"
@@ -278,18 +280,21 @@ def writer_session(
     state_store: GraphStateStore | None = None,
     run_id: str | None = None,
     gate_timeout: float = 30.0,
+    finalize: bool = True,
 ) -> Iterator[str | None]:
     """Hold the global writer mutex and exclusive serving lease.
 
-    Re-entrant within a process; separate processes fail with ``build_busy``.
-    When ``state_store`` is supplied, the outermost entry moves the graph to
-    ``building`` and sets it ``ready`` on success or ``unavailable`` on failure.
+    Re-entrant within one thread; a competing writer (another thread or a
+    separate process) fails with ``build_busy``.  When ``state_store`` is
+    supplied, the outermost entry moves the graph to ``building`` and sets it
+    ``ready`` on success (unless ``finalize`` is False, which leaves it
+    ``building`` for a resumable checkpoint) or ``unavailable`` on failure.
     """
     if dry_run:
         yield None
         return
 
-    key = str(writer_lock_path(config))
+    key = (str(writer_lock_path(config)), threading.get_ident())
     with _registry_lock:
         holder = _holders.get(key)
         outermost = holder is None
@@ -316,7 +321,7 @@ def writer_session(
         if outermost and state_store is not None:
             state_store.begin(operation, run_id=resolved_run)
         yield resolved_run
-        if outermost and state_store is not None:
+        if outermost and state_store is not None and finalize:
             state_store.ready()
     except BaseException as exc:
         if outermost and state_store is not None:
@@ -352,3 +357,36 @@ class ServingGate:
             yield
         finally:
             _release(handle)
+
+
+@contextmanager
+def graph_session(
+    config: Any,
+    *,
+    operation: str,
+    dry_run: bool = False,
+    allow_migration: bool = False,
+    finalize: bool = True,
+) -> Iterator[GraphStateStore | None]:
+    """Stage entrypoint session: schema guard + writer gate + persistent state.
+
+    Standalone stage CLIs use this so they refuse a mismatched schema and share
+    the global coordinator, rather than mutating the graph unprotected.
+    """
+    if dry_run:
+        yield None
+        return
+    client = connect(config.mongo.uri, timeout_ms=BUILD_TIMEOUT_MS)
+    try:
+        meta = client[config.mongo.database][config.mongo.meta]
+        assert_schema(config, meta, allow_migration=allow_migration)
+        store = GraphStateStore(config, meta)
+        with writer_session(
+            config,
+            operation=operation,
+            state_store=store,
+            finalize=finalize,
+        ):
+            yield store
+    finally:
+        client.close()

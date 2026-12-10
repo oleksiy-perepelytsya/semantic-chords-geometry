@@ -17,9 +17,15 @@ from pathlib import Path
 from typing import Any
 
 from mm.config import Config
+from mm.db import BUILD_TIMEOUT_MS, connect
 from mm.ids import chord_id, cm_id, term_id
 from mm.ingest import NormalizedRow, parse_line
-from mm.writer import ServingGate
+from mm.writer import (
+    READY,
+    BuildUnavailableError,
+    ServingGate,
+    read_state,
+)
 
 AUTHORED_AT_KEY = "_authored_at"
 
@@ -167,6 +173,29 @@ def authored_path(config: Config) -> Path:
     return config.authored_path
 
 
+def _assert_serving_admits(config: Config) -> None:
+    """Refuse an overlay append while the graph is not ready.
+
+    Best effort: if the build document is unreachable, the OS admission gate in
+    :class:`ServingGate` still applies.  If it is reachable and the graph is not
+    ready (e.g. after a crashed writer), the append fails closed.
+    """
+    try:
+        client = connect(config.mongo.uri, timeout_ms=BUILD_TIMEOUT_MS)
+    except Exception:  # pragma: no cover - environment dependent
+        return
+    try:
+        meta = client[config.mongo.database][config.mongo.meta]
+        state = read_state(meta)
+        if state.state != READY:
+            raise BuildUnavailableError(
+                f"build_unavailable: graph state is {state.state!r}; "
+                "refusing to append"
+            )
+    finally:
+        client.close()
+
+
 def append_authored_row(
     config: Config, row: dict[str, Any]
 ) -> dict[str, Any]:
@@ -180,6 +209,7 @@ def append_authored_row(
     path.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(row, ensure_ascii=False)
     lock_path = path.with_name(path.name + ".lock")
+    _assert_serving_admits(config)
 
     with ServingGate(config).request():
         with lock_path.open("a+") as lock:

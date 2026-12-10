@@ -29,7 +29,7 @@ from mm.vectors import (
     pack_vec,
     unpack_vec,
 )
-from mm.writer import writer_session
+from mm.writer import graph_session
 
 BUILD_ID = "build"
 CHORD_BATCH_SIZE = 500
@@ -399,6 +399,10 @@ def run_s4(
                     spec.tension,
                 )
                 set_fields.update(base_relation_fields(geometry_id))
+                # ``level`` is fixed at 13 for base chords and is written via
+                # $setOnInsert; keeping it out of $set avoids a MongoDB conflict
+                # from modifying the same path through both operators.
+                set_fields.pop("level", None)
                 set_fields["tension_key"] = tension_key(spec.tension)
             else:
                 raw = sketcher(
@@ -604,7 +608,7 @@ def main(argv: list[str] | None = None) -> int:
             source_path=args.source,
             authored_path=args.authored,
         )
-        with writer_session(config, operation="s4", dry_run=args.dry_run):
+        with graph_session(config, operation="s4", dry_run=args.dry_run):
             result = run_s4(config, dry_run=args.dry_run, force=args.force)
     except (ValueError, RuntimeError, FileNotFoundError, PyMongoError) as exc:
         print(f"S4 failed: {exc}", file=sys.stderr)

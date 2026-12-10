@@ -34,7 +34,7 @@ from mm.ids import (
     meta_chord_id,
     normalize_term,
 )
-from mm.ingest import VALID_TENSION
+from mm.ingest import SourceIncompleteError, VALID_TENSION
 from mm.meta_chords import (
     meta_channels,
     meta_relation_fields,
@@ -63,6 +63,8 @@ class MetaCandidate:
     tension_status: str
     snapshots: dict[str, dict[str, Any]]
     author: str | None = None
+    rationale: str | None = None
+    theory_of_mind: str | None = None
     grounding_probes: tuple[str, ...] = ()
     prompt_version: str | None = None
     prompt_revision: str | None = None
@@ -152,6 +154,15 @@ def parse_meta_line(line_no: int, raw: bytes) -> ParsedRow:
     if obj.get("node_type") == "meta_chord" and all(
         isinstance(obj.get(key), str) for key in ("cm1_id", "bridge_id", "cm2_id")
     ):
+        legacy_values = [obj.get(key) for key in LEGACY_TRIPLE]
+        canonical_values = [obj["cm1_id"], obj["bridge_id"], obj["cm2_id"]]
+        if any(isinstance(value, str) for value in legacy_values) and any(
+            not isinstance(value, str) or value != canonical
+            for value, canonical in zip(legacy_values, canonical_values)
+        ):
+            return ParsedRow(
+                line_no, "malformed", None, "conflicting_aliases", obj
+            )
         tension, error = _parse_canonical_tension(obj)
         if error is not None:
             return ParsedRow(line_no, "malformed", None, "invalid_tension", obj)
@@ -163,13 +174,19 @@ def parse_meta_line(line_no: int, raw: bytes) -> ParsedRow:
         )
         candidate = MetaCandidate(
             source_line=line_no,
-            cm1=obj["cm1_id"],
-            bridge=obj["bridge_id"],
-            cm2=obj["cm2_id"],
+            cm1=canonical_values[0],
+            bridge=canonical_values[1],
+            cm2=canonical_values[2],
             tension=tension,  # type: ignore[arg-type]
             tension_status="explicit",
             snapshots={},
             author=obj.get("author") if isinstance(obj.get("author"), str) else None,
+            rationale=obj.get("rationale")
+            if isinstance(obj.get("rationale"), str)
+            else None,
+            theory_of_mind=obj.get("theory_of_mind")
+            if isinstance(obj.get("theory_of_mind"), str)
+            else None,
             grounding_probes=probes,
             prompt_version=obj.get("_prompt_version"),
             prompt_revision=obj.get("_prompt_revision"),
@@ -179,6 +196,13 @@ def parse_meta_line(line_no: int, raw: bytes) -> ParsedRow:
         return ParsedRow(line_no, "candidate", candidate, None, obj)
     if not all(isinstance(obj.get(key), str) for key in LEGACY_TRIPLE):
         return ParsedRow(line_no, "malformed", None, "invalid_reference")
+    # A legacy row that also carries conflicting canonical aliases is malformed.
+    canonical_values = [obj.get(key) for key in ("cm1_id", "bridge_id", "cm2_id")]
+    if any(isinstance(value, str) for value in canonical_values) and any(
+        not isinstance(value, str) or value != obj[legacy]
+        for value, legacy in zip(canonical_values, LEGACY_TRIPLE)
+    ):
+        return ParsedRow(line_no, "malformed", None, "conflicting_aliases", obj)
     tension, tension_status, error = _parse_meta_tension(obj)
     if error is not None:
         return ParsedRow(line_no, "malformed", None, "invalid_tension")
@@ -200,6 +224,12 @@ def parse_meta_line(line_no: int, raw: bytes) -> ParsedRow:
         tension_status=tension_status,
         snapshots=snapshots,
         author=obj.get("author") if isinstance(obj.get("author"), str) else None,
+        rationale=obj.get("rationale")
+        if isinstance(obj.get("rationale"), str)
+        else None,
+        theory_of_mind=obj.get("theory_of_mind")
+        if isinstance(obj.get("theory_of_mind"), str)
+        else None,
         grounding_probes=probes,
         prompt_version=obj.get("_prompt_version"),
         prompt_revision=obj.get("_prompt_revision"),
@@ -377,8 +407,9 @@ def _meta_attestation_document(
         "source_line": candidate.source_line,
         "tension_status": candidate.tension_status,
         "author": candidate.author,
+        "rationale": candidate.rationale,
         "grounding_probes": list(candidate.grounding_probes),
-        "theory_of_mind": None,
+        "theory_of_mind": candidate.theory_of_mind,
         "source_run_id": candidate.source_run_id,
         "source_cycle": candidate.source_cycle,
         "prompt_version": candidate.prompt_version,
@@ -389,6 +420,7 @@ def _meta_attestation_document(
             "cm2_chord_id": candidate.cm2,
             "tension": candidate.tension,
             "author": candidate.author,
+            "rationale": candidate.rationale,
         },
     }
 
@@ -426,6 +458,16 @@ def run_meta_import(
         parse_meta_line(line_no, raw)
         for line_no, raw in enumerate(_split_lines(data), start=1)
     ]
+    if not data.endswith(b"\n") and parsed:
+        last = parsed[-1]
+        if last.kind == "malformed" and last.reason in {
+            "invalid_json",
+            "decode_error",
+        }:
+            raise SourceIncompleteError(
+                f"{path}: last line looks partially written; retry after the "
+                "source file is complete"
+            )
     dim = int(config.embedding["d"])
     m = int(config.sketch["m"])
 
@@ -451,6 +493,13 @@ def run_meta_import(
                 config, nodes, geometry_id, parsed, dim, m, file_sha
             )
             counts = Counter(outcome.status for outcome in outcomes)
+            manifest_by_sha = {
+                "file_sha": file_sha,
+                "at": _utcnow(),
+                "geometry_id": geometry_id,
+                "rows": len(parsed),
+                "outcomes": [outcome.__dict__ for outcome in outcomes],
+            }
             if apply:
                 _publish(
                     config,
@@ -469,12 +518,16 @@ def run_meta_import(
                             "counts.meta_chords": nodes.count_documents(
                                 {"node_type": "meta_chord"}
                             ),
+                            "counts.attestations": attestations.count_documents(
+                                {}
+                            ),
                             "migrations.meta_import.last": {
                                 "at": _utcnow(),
                                 "file_sha": file_sha,
                                 "geometry_id": geometry_id,
                                 "outcomes": dict(sorted(counts.items())),
                             },
+                            f"migrations.meta_import.manifests.{file_sha[:12]}": manifest_by_sha,
                         }
                     },
                 )

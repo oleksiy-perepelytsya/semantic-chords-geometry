@@ -32,6 +32,9 @@ from mm.db import BUILD_TIMEOUT_MS, connect, retry_mongo
 from mm.embed import resolve_model_fingerprint
 from mm.meta_chords import (
     BASE_SKETCH_PROFILE,
+    BASE_TENSION_SKETCH_PROFILE,
+    META_SKETCH_PROFILE,
+    META_TENSION_SKETCH_PROFILE,
     base_channels,
     base_relation_fields,
     tension_key,
@@ -225,7 +228,12 @@ def _backfill_chords(
     m = int(config.sketch["m"])
     base_filter: dict[str, Any] = {"node_type": "chord"}
     if not rebuild:
-        base_filter["sketch_profile"] = {"$ne": BASE_SKETCH_PROFILE}
+        # Resume selection must include chords whose geometry is stale, not just
+        # those missing the profile, so a previous generation is fully rebuilt.
+        base_filter["$or"] = [
+            {"sketch_profile": {"$ne": BASE_SKETCH_PROFILE}},
+            {"geometry_id": {"$ne": geometry_id}},
+        ]
 
     processed = 0
     written = 0
@@ -369,6 +377,46 @@ def _write_meta(
     )
 
 
+def _assert_complete(config: Config, nodes: Any, geometry_id: str) -> None:
+    """Fail if the generation is not fully migrated before activation."""
+    issues: list[str] = []
+    for node_type in ("term", "cm"):
+        total = nodes.count_documents({"node_type": node_type})
+        done = nodes.count_documents(
+            {"node_type": node_type, "geometry_id": geometry_id}
+        )
+        if done != total:
+            issues.append(f"{node_type} {done}/{total}")
+    profiles = {
+        "chord": (BASE_SKETCH_PROFILE, BASE_TENSION_SKETCH_PROFILE),
+        "meta_chord": (META_SKETCH_PROFILE, META_TENSION_SKETCH_PROFILE),
+    }
+    for node_type, (base_profile, tension_profile) in profiles.items():
+        total = nodes.count_documents({"node_type": node_type})
+        baseline = nodes.count_documents(
+            {
+                "node_type": node_type,
+                "geometry_id": geometry_id,
+                "sketch_profile": base_profile,
+            }
+        )
+        tension = nodes.count_documents(
+            {
+                "node_type": node_type,
+                "geometry_id": geometry_id,
+                "tension_sketch_profile": tension_profile,
+            }
+        )
+        if baseline != total or tension != total:
+            issues.append(
+                f"{node_type} profiles {baseline}/{tension} of {total}"
+            )
+    if issues:
+        raise RuntimeError(
+            "migration incomplete; refusing to activate: " + "; ".join(issues)
+        )
+
+
 def run_migration(
     config: Config,
     *,
@@ -395,12 +443,14 @@ def run_migration(
         assert_schema(config, meta, allow_migration=True)
         ctx = resolve_geometry_context(config, meta_doc)
 
+        full = limit is None
         store = GraphStateStore(config, meta)
         with writer_session(
             config,
             operation="migrate-v2",
             state_store=store,
             dry_run=not apply,
+            finalize=full,
         ):
             terms = _set_geometry_fields(
                 nodes, "term", ctx["geometry_id"], apply=apply
@@ -418,7 +468,10 @@ def run_migration(
                 rebuild=rebuild,
                 allow_drift=allow_drift,
             )
-            if apply:
+            if apply and full:
+                # Only a complete, generation-consistent pass may flip the
+                # global schema and mark the graph ready.
+                _assert_complete(config, nodes, ctx["geometry_id"])
                 _write_meta(config, meta, ctx, {
                     "terms": terms,
                     "cms": cms,
@@ -428,6 +481,7 @@ def run_migration(
         return {
             "ok": True,
             "apply": apply,
+            "complete": full,
             "database": config.mongo.database,
             "geometry_id": ctx["geometry_id"],
             "model_fingerprint": ctx["model_fingerprint"],

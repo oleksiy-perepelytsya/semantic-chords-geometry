@@ -27,7 +27,12 @@ from mm.writer import GraphStateStore, assert_schema, writer_session
 
 
 def _run_chain(
-    config: Config, *, dry_run: bool, force: bool, recenter: bool = False
+    config: Config,
+    *,
+    dry_run: bool,
+    force: bool,
+    recenter: bool = False,
+    adopt_cache: bool = False,
 ) -> dict[str, Any]:
     """Run S0-S4 against one frozen source snapshot."""
     s0_result = write_build_meta(config, force=force, dry_run=dry_run)
@@ -37,7 +42,12 @@ def _run_chain(
     scan = scan_sources(config.source_paths)
     s1_result = run_s1(config, dry_run=dry_run, scan=scan)
     s2_result = run_s2(
-        config, dry_run=dry_run, force=force, recenter=recenter, scan=scan
+        config,
+        dry_run=dry_run,
+        force=force,
+        recenter=recenter,
+        adopt_cache=adopt_cache,
+        scan=scan,
     )
     s3_result = run_s3(config, dry_run=dry_run, force=force, scan=scan)
     s4_result = run_s4(config, dry_run=dry_run, force=force, scan=scan)
@@ -76,6 +86,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Recompute mu over every retained term and re-center them.",
     )
+    parser.add_argument(
+        "--adopt-cache",
+        action="store_true",
+        help="Adopt alias-only embedding cache rows under the resolved "
+        "fingerprint, recording explicit provenance in bary_meta.",
+    )
     args = parser.parse_args(argv)
 
     client = None
@@ -101,7 +117,11 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.dry_run:
             results = _run_chain(
-                config, dry_run=True, force=args.force, recenter=args.recenter
+                config,
+                dry_run=True,
+                force=args.force,
+                recenter=args.recenter,
+                adopt_cache=args.adopt_cache,
             )
         else:
             client = connect(config.mongo.uri, timeout_ms=BUILD_TIMEOUT_MS)
@@ -116,6 +136,7 @@ def main(argv: list[str] | None = None) -> int:
                     dry_run=False,
                     force=args.force,
                     recenter=args.recenter,
+                    adopt_cache=args.adopt_cache,
                 )
     except (ValueError, RuntimeError, FileNotFoundError, PyMongoError) as exc:
         print(f"update failed: {exc}", file=sys.stderr)

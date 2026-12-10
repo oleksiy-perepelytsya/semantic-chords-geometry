@@ -21,6 +21,21 @@ class NemotronAuditTests(unittest.TestCase):
             for i, raw in enumerate(_split_lines(data), start=1)
         ]
 
+    def test_conflicting_aliases_are_quarantined(self) -> None:
+        import json as _json
+
+        canonical = {
+            "node_type": "meta_chord",
+            "cm1_id": "sha256:" + "a" * 64,
+            "bridge_id": "sha256:" + "b" * 64,
+            "cm2_id": "sha256:" + "c" * 64,
+            "cm1_chord_id": "sha256:" + "d" * 64,
+            "tension": {"cm1": "+", "cm2": "+"},
+        }
+        row = parse_meta_line(1, _json.dumps(canonical).encode())
+        self.assertEqual(row.kind, "malformed")
+        self.assertEqual(row.reason, "conflicting_aliases")
+
     def test_row_kind_counts(self) -> None:
         kinds = Counter(row.kind for row in self.rows)
         self.assertEqual(kinds["candidate"], 242)

@@ -81,10 +81,14 @@ class TensionModeTests(unittest.TestCase):
         self.assertEqual(evaluate_tension(IGNORE, None, {"cm1": "+", "cm2": "+"}), (1.0, True))
         self.assertEqual(evaluate_tension(IGNORE, {"cm1": "+", "cm2": "+"}, {"cm1": "-", "cm2": None}), (1.0, True))
 
-    def test_compatible_zero_is_ineligible(self) -> None:
-        k, eligible = evaluate_tension(COMPATIBLE, {"cm1": "+", "cm2": "+"}, {"cm1": "-", "cm2": "+"})
+    def test_compatible_zero_child_contributes_zero_not_ineligible(self) -> None:
+        k, eligible = evaluate_tension(
+            COMPATIBLE, {"cm1": "+", "cm2": "+"}, {"cm1": "-", "cm2": "+"}
+        )
         self.assertEqual(k, 0.0)
-        self.assertFalse(eligible)
+        # A zero-compatibility child contributes zero; the candidate stays
+        # eligible so other roles can still score (plan §6.3).
+        self.assertTrue(eligible)
 
     def test_compatible_omitted_root_is_one(self) -> None:
         self.assertEqual(evaluate_tension(COMPATIBLE, None, {"cm1": "+", "cm2": "+"}), (1.0, True))
