@@ -65,6 +65,21 @@ class FingerprintCacheTests(unittest.TestCase):
             ) as cache:
                 self.assertEqual(cache.get_many(["alpha"]), {})
 
+    def test_legacy_rows_reused_without_explicit_adoption(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cache.sqlite"
+            vector = _vector(2)
+            # Legacy cache: key model+norm, fingerprint column unset.
+            with EmbeddingCache(path, model="m", dim=8) as cache:
+                cache.put_many({"alpha": vector})
+
+            # A resolved fingerprint must not invalidate the legacy rows.
+            with EmbeddingCache(
+                path, model="m", dim=8, model_fingerprint=FP_A, read_only=True
+            ) as cache:
+                self.assertIn("alpha", cache.get_many(["alpha"]))
+                self.assertEqual(cache.count(), 1)
+
     def test_no_fingerprint_preserves_legacy_behavior(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "cache.sqlite"

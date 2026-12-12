@@ -245,16 +245,35 @@ def run_s2(
         if existing_meta is None:
             raise RuntimeError("bary_meta build document missing; run S0 first")
 
+        embedding_meta = existing_meta.get("embedding") or {}
+        recorded_fingerprint = embedding_meta.get("fingerprint")
+        # Bind legacy rows (no recorded digest) or the same generation
+        # automatically; only a genuinely different digest needs the explicit
+        # --adopt-cache flag (otherwise the model changed and we re-embed).
+        adopt = (
+            adopt_cache
+            or recorded_fingerprint is None
+            or recorded_fingerprint == fingerprint
+        )
+        provenance = None
+        if adopt:
+            reason = (
+                "operator:adopt-cache"
+                if adopt_cache
+                else (
+                    "legacy-cache-bind"
+                    if recorded_fingerprint is None
+                    else "same-generation"
+                )
+            )
+            provenance = f"{reason}@{fingerprint}"
+
         cache = _cache_for(
             config,
             read_only=False,
             fingerprint=fingerprint,
-            adopt=adopt_cache,
-            provenance=(
-                f"operator:adopt-existing-cache@{fingerprint}"
-                if adopt_cache and fingerprint
-                else None
-            ),
+            adopt=adopt,
+            provenance=provenance,
         )
         if embedder is None:
             embedder = _embedder_for(config)
@@ -462,11 +481,7 @@ def run_s2(
                     "embedding.fingerprint": fingerprint,
                     "embedding.dimensions": dim,
                     "embedding.cache_adopted": cache.adopted,
-                    "embedding.cache_adoption_provenance": (
-                        f"operator:adopt-existing-cache@{fingerprint}"
-                        if adopt_cache and fingerprint
-                        else None
-                    ),
+                    "embedding.cache_adoption_provenance": provenance,
                     "embedding.term_count": final_count,
                     "stages.s2": stage_doc,
                     "stages.s3": {
@@ -542,8 +557,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--adopt-cache",
         action="store_true",
-        help="Adopt alias-only cache rows under the resolved fingerprint "
-        "(requires explicit provenance; records it in bary_meta).",
+        help="Force adoption of alias-only cache rows even when the resolved "
+        "digest differs from the recorded generation (records provenance).",
     )
     args = parser.parse_args(argv)
 

@@ -254,41 +254,25 @@ class EmbeddingCache:
             self._has_fingerprint = self._column_exists("fingerprint")
 
     def _adopt(self, provenance: str) -> int:
-        """Re-key alias-only rows under the resolved fingerprint.
+        """Bind alias-only rows to the resolved fingerprint.
 
-        Rewriting the key (which now includes the fingerprint) keeps distinct
-        model generations from colliding in one cache.  The caller must have
-        recorded ``provenance`` for why the existing vectors are trusted.
+        The cache key is ``model + norm`` (generation-stable); the fingerprint
+        lives in its own column and is used to filter reads.  Binding the
+        existing rows to the active digest records which generation they belong
+        to, so a later, different digest will not silently reuse them.
         """
         if self.connection is None:
             return 0
-        rows = self.connection.execute(
+        cursor = self.connection.execute(
             """
-            SELECT key, norm, vector, updated_at FROM term_vectors
+            UPDATE term_vectors SET fingerprint = ?
             WHERE model = ? AND dim = ?
               AND (fingerprint IS NULL OR fingerprint = '')
             """,
-            (self.model, self.dim),
-        ).fetchall()
-        adopted = 0
-        for old_key, norm, blob, updated_at in rows:
-            new_key = self._key(norm)
-            self.connection.execute(
-                """
-                INSERT OR REPLACE INTO term_vectors
-                  (key, norm, model, dim, vector, updated_at, fingerprint)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (new_key, norm, self.model, self.dim, blob, updated_at, self.model_fingerprint),
-            )
-            if new_key != old_key:
-                self.connection.execute(
-                    "DELETE FROM term_vectors WHERE key = ?", (old_key,)
-                )
-            adopted += 1
-        if adopted:
-            self.connection.commit()
-        return adopted
+            (self.model_fingerprint, self.model, self.dim),
+        )
+        self.connection.commit()
+        return max(int(cursor.rowcount or 0), 0)
 
     def _column_exists(self, name: str) -> bool:
         if self.connection is None:
@@ -299,16 +283,21 @@ class EmbeddingCache:
         return any(row[1] == name for row in rows)
 
     def _fingerprint_filter(self) -> tuple[str, list[str]]:
+        # Unadopted rows (NULL fingerprint) are treated as belonging to the
+        # active generation so an existing cache keeps working; they are bound
+        # to the digest on the write path via adoption.
         if self.model_fingerprint and self._has_fingerprint:
-            return " AND fingerprint = ?", [self.model_fingerprint]
+            return " AND (fingerprint IS NULL OR fingerprint = ?)", [
+                self.model_fingerprint
+            ]
         return "", []
 
     def _key(self, norm: str) -> str:
-        payload = self.model.encode("utf-8") + b"\0"
-        if self.model_fingerprint:
-            payload += self.model_fingerprint.encode("utf-8") + b"\0"
-        payload += norm.encode("utf-8")
-        return hashlib.sha256(payload).hexdigest()
+        # Generation-stable: the fingerprint is a separate column, not part of
+        # the identity, so re-resolving an alias does not invalidate the cache.
+        return hashlib.sha256(
+            self.model.encode("utf-8") + b"\0" + norm.encode("utf-8")
+        ).hexdigest()
 
     def get_many(self, norms: Sequence[str]) -> dict[str, np.ndarray]:
         if self.connection is None or not norms:

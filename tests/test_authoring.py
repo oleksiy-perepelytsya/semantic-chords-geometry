@@ -4,6 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from mm.authoring import (
     AuthoringError,
@@ -109,6 +110,14 @@ class BuildAuthoredRowTests(unittest.TestCase):
 
 
 class AppendAuthoredRowTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # The overlay append path checks the live graph's persistent state.
+        # Unit tests isolate that check; the OS-gate test below still exercises
+        # the admission barrier directly.
+        patcher = patch("mm.authoring._assert_serving_admits", return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def _config(self, tmp: str):
         return load_config(authored_path=str(Path(tmp) / "authored.jsonl"))
 

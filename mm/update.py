@@ -89,8 +89,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--adopt-cache",
         action="store_true",
-        help="Adopt alias-only embedding cache rows under the resolved "
-        "fingerprint, recording explicit provenance in bary_meta.",
+        help="Force adoption of alias-only cache rows even when the resolved "
+        "model digest differs from the recorded generation (records provenance).",
     )
     args = parser.parse_args(argv)
 
