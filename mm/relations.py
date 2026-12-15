@@ -41,6 +41,10 @@ REL_PROJECTION = {
     "depth": 1,
     "level": 1,
     "tension": 1,
+    "tension_key": 1,
+    "geometry_id": 1,
+    "vector_status": 1,
+    "tension_vector_status": 1,
     "n_attest": 1,
     "theory_of_mind": 1,
 }
@@ -583,6 +587,9 @@ def get_relation_view(nodes: Any, relation_id: str, *, expand_depth: int = 0, _s
         "shape_id": doc.get("shape_id"),
         "tension": doc.get("tension"),
         "tension_key": doc.get("tension_key"),
+        "geometry_id": doc.get("geometry_id"),
+        "vector_status": doc.get("vector_status"),
+        "tension_vector_status": doc.get("tension_vector_status"),
         "n_attest": int(doc.get("n_attest", 0)),
         "theory_of_mind": sorted(doc.get("theory_of_mind") or []),
     }

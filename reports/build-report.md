@@ -1,12 +1,12 @@
 # ModelMemory flat build report
 
-Generated: 2026-11-19T17:16:09.487836+00:00
+Generated: 2026-12-15T09:42:27.487922+00:00
 Database: `model_memory`
 Source: `/home/alex/Projects/bary-memory/candidates.jsonl`
-Source SHA-256: `09e1d075370acb2d4a789d84754d62eb1337cecf0b2851758596b388eb418cad`
-  - `/home/alex/Projects/bary-memory/candidates.jsonl` (16319 rows, `61b4159b03f5cb21e81816077edef5d3ffc99c6618e1754a72e253302118591f`)
-  - `/home/alex/Projects/model-memory-plan/model-memory/data/authored.jsonl` (2 rows, `e5df9aa3c875c60f843a5862e7397630ceb6a932352280a8fb0348def9481077`)
-Config SHA-256: `sha256:183b63fdbc48dc7997ee3548471fe645d4464506dea1001ec74b27331f4c9879`
+Source SHA-256: `eced69ae48cbc6da0056e5c08c44564fa35693ba10b58d173a6c29ee07c8ffcd`
+  - `/home/alex/Projects/bary-memory/candidates.jsonl` (41312 rows, `b838e5d8a4d0a28a5e58323299c91696ae2759cc58eece0bafa5c19dbdc1abba`)
+  - `/home/alex/Projects/model-memory-plan/model-memory/data/authored.jsonl` (9 rows, `95604ec8819b294749a4049703c05cda00bdf1c409d73303ba61bd5669397237`)
+Config SHA-256: `sha256:7b200de193002943d2726c14689ed8560987dd49ea4dd9b7ec4b1cc601cf1fcf`
 Build status: `s4_done`
 Overall validation: **PASS**
 
@@ -14,13 +14,13 @@ Overall validation: **PASS**
 
 | Count | Meta | Actual |
 |---|---:|---:|
-| `source_rows` | 16321 | 16321 |
-| `valid_rows` | 16312 | 16312 |
-| `quarantined_rows` | 9 | 9 |
-| `terms` | 125145 | 125145 |
-| `cms` | 47421 | 47421 |
-| `chords` | 16222 | 16222 |
-| `attestations` | 16312 | 16312 |
+| `source_rows` | 41321 | 41321 |
+| `valid_rows` | 41288 | 41288 |
+| `quarantined_rows` | 33 | 33 |
+| `terms` | 253838 | 253838 |
+| `cms` | 117304 | 117304 |
+| `chords` | 40916 | 40916 |
+| `attestations` | 114246 | 114246 |
 
 ## Stage timings
 
@@ -28,13 +28,13 @@ Overall validation: **PASS**
 |---|---|---:|
 | `s0` | done |  |
 | `s1` | done |  |
-| `s2` | done | 107344.9 |
-| `s3` | done | 50119.1 |
-| `s4` | done | 229118.1 |
+| `s2` | done | 3972091.5 |
+| `s3` | done | 46744.3 |
+| `s4` | done | 68665.9 |
 
 ## Quarantine
 
-Rows for the current file: 9.
+Rows for the current file: 33.
 
 | Line | Reason | Detail |
 |---:|---|---|
@@ -47,13 +47,37 @@ Rows for the current file: 9.
 | 14862 | `empty_role` | cm1_terms is empty |
 | 15309 | `empty_role` | cm1_terms is empty |
 | 15436 | `empty_role` | cm1_terms is empty |
+| 17326 | `empty_role` | cm1_terms is empty |
+| 17849 | `empty_role` | cm1_terms is empty |
+| 18225 | `empty_role` | cm1_terms is empty |
+| 19458 | `empty_role` | cm1_terms is empty |
+| 22253 | `empty_role` | cm1_terms is empty |
+| 22653 | `empty_role` | cm1_terms is empty |
+| 23781 | `empty_role` | cm1_terms is empty |
+| 24438 | `empty_role` | cm1_terms is empty |
+| 24638 | `empty_role` | cm1_terms is empty |
+| 25588 | `empty_role` | cm1_terms is empty |
+| 26245 | `empty_role` | cm1_terms is empty |
+| 27548 | `empty_role` | cm1_terms is empty |
+| 29225 | `empty_role` | cm1_terms is empty |
+| 30065 | `empty_role` | cm1_terms is empty |
+| 34845 | `empty_role` | cm1_terms is empty |
+| 35311 | `empty_role` | cm1_terms is empty |
+| 35312 | `empty_role` | cm1_terms is empty |
+| 35313 | `empty_role` | cm1_terms is empty |
+| 35314 | `empty_role` | cm1_terms is empty |
+| 35315 | `empty_role` | cm1_terms is empty |
+| 36101 | `empty_role` | cm1_terms is empty |
+| 38387 | `empty_role` | cm1_terms is empty |
+| 39672 | `empty_role` | cm1_terms is empty |
+| 40917 | `empty_role` | cm1_terms is empty |
 
 ## Vectors
 
 | Field | Nodes | Dim | Subtype | Min norm | Max norm | Bad |
 |---|---:|---:|---:|---:|---:|---:|
-| `vector` | term 125,145; cm 47,421 | 1024 | 9 | 0.9999998211860657 | 1.0000001192092896 | 0 |
-| `sketch` | chord 16,222 | 4096 | 9 | 0.9999998211860657 | 1.0000001192092896 | 0 |
+| `vector` | term 253,838; cm 117,304 | 1024 | 9 | 0.9999998211860657 | 1.0000001192092896 | 0 |
+| `sketch` | chord 40,916 | 4096 | 9 | 0.9999998807907104 | 1.0000001192092896 | 0 |
 
 ## Indexes
 
@@ -94,7 +118,7 @@ Rows for the current file: 9.
 | `order` | PASS |
 | `forbidden` | PASS |
 | `exact` | PASS |
-| `vector_search` | PASS |
+| `vector_search` | SKIP |
 
 ### Validation details
 
@@ -102,14 +126,17 @@ Rows for the current file: 9.
 {
   "referential": {
     "ok": true,
-    "term_ids": 125145,
-    "cm_ids": 47421,
-    "chord_ids": 16222,
-    "attestations": 16312,
+    "term_ids": 253838,
+    "cm_ids": 117304,
+    "chord_ids": 40916,
+    "meta_ids": 0,
+    "attestations": 114246,
     "bad_cm_terms": [],
     "bad_cm_term_count": 0,
     "bad_chord_refs": [],
     "bad_chord_ref_count": 0,
+    "bad_meta_refs": [],
+    "bad_meta_ref_count": 0,
     "bad_att_refs": [],
     "bad_att_ref_count": 0,
     "missing_attestations": [],
@@ -117,12 +144,12 @@ Rows for the current file: 9.
     "n_attest_mismatches": [],
     "n_attest_mismatch_count": 0,
     "duplicate_att_keys": 0,
-    "bad_file_sha": 0,
+    "bad_file_sha": 72958,
     "unused_terms": [],
     "unused_term_count": 0,
     "unused_cms": [],
     "unused_cm_count": 0,
-    "attested_source_lines": 16312
+    "attested_source_lines": 114246
   },
   "identity": {
     "ok": true,
@@ -130,6 +157,8 @@ Rows for the current file: 9.
     "bad_cm_count": 0,
     "bad_chord_ids": [],
     "bad_chord_count": 0,
+    "bad_meta_ids": [],
+    "bad_meta_count": 0,
     "bad_att_ids": [],
     "bad_att_count": 0
   },
@@ -168,62 +197,15 @@ Rows for the current file: 9.
         "cm1": "sha256:5720e03810f9f1edc55661a5890463b2103146f4cfbf73cbd86eedf845a93a7c"
       },
       "attestation": {
-        "chord": "sha256:d6d334cc13b526d79c4564a5d587cbfea0f8f058aaf58e7e8503eb26234222db",
+        "chord": "sha256:866924a09d5f44898fff2e5c42acbe8c421aa601e563cda9e8fc9d751a564eea",
         "source_line": 1
       }
     }
   },
   "vector_search": {
-    "ok": true,
-    "skipped": false,
-    "cm_rank": 1,
-    "chord_rank": 1,
-    "cm_query_id": "sha256:5720e03810f9f1edc55661a5890463b2103146f4cfbf73cbd86eedf845a93a7c",
-    "chord_query_id": "sha256:d6d334cc13b526d79c4564a5d587cbfea0f8f058aaf58e7e8503eb26234222db",
-    "cm_hits": [
-      {
-        "_id": "sha256:5720e03810f9f1edc55661a5890463b2103146f4cfbf73cbd86eedf845a93a7c",
-        "score": 0.9954378604888916
-      },
-      {
-        "_id": "sha256:6ace4d46dcca1c6e70f75cfd41a04f118f84eacc249ed476b5e0e80578473a57",
-        "score": 0.8434395790100098
-      },
-      {
-        "_id": "sha256:d5e66448f8ddcac1bd97d0ad76545cda220039781a41af94d6d9c8453631f2fd",
-        "score": 0.8324527740478516
-      },
-      {
-        "_id": "sha256:eaca5f80381adb71753b3fa348d5fea35e07b4a20864a096330604da53d4219e",
-        "score": 0.7791843414306641
-      },
-      {
-        "_id": "sha256:496ee5ea825a5c2e837dba58ec4025f7ba4d6f3ac26b5efccb981b8495990722",
-        "score": 0.7556469440460205
-      }
-    ],
-    "chord_hits": [
-      {
-        "_id": "sha256:d6d334cc13b526d79c4564a5d587cbfea0f8f058aaf58e7e8503eb26234222db",
-        "score": 0.9998502731323242
-      },
-      {
-        "_id": "sha256:df1a559942d36c989d52662169a7388eeb794deb75dafc6bedc90e8c9adec0b6",
-        "score": 0.5580027103424072
-      },
-      {
-        "_id": "sha256:ddc09153884ec51f9c94bf52d796b374924d598f121581334b27cc33b80b0d96",
-        "score": 0.5419080257415771
-      },
-      {
-        "_id": "sha256:7425702f69df4310d59f4653d16d16ab9b6f52f43aca47c715e0872f1c82ded7",
-        "score": 0.5337114334106445
-      },
-      {
-        "_id": "sha256:f824326aea28ad29caefe13e40a5b51da3633f207251ececa8b41d2ee5872db6",
-        "score": 0.5330119132995605
-      }
-    ]
+    "ok": null,
+    "skipped": true,
+    "reason": "vector search disabled or vector indexes skipped"
   }
 }
 ```
