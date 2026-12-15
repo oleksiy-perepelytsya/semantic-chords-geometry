@@ -34,6 +34,7 @@ RELATION_TYPES = ("chord", "meta_chord")
 REL_PROJECTION = {
     "_id": 1,
     "node_type": 1,
+    "composition": 1,
     "cm1": 1,
     "bridge": 1,
     "cm2": 1,
