@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-15T09:42:27.488805+00:00",
+  "generated_at": "2026-12-15T10:01:41.586684+00:00",
   "database": "model_memory",
   "source": {
     "path": "/home/alex/Projects/bary-memory/candidates.jsonl",
@@ -37,7 +37,8 @@
         "terms": 253838,
         "cms": 117304,
         "chords": 40916,
-        "attestations": 114246
+        "attestations": 116911,
+        "meta_chords": 2658
       },
       "actual": {
         "source_rows": 41321,
@@ -46,7 +47,7 @@
         "terms": 253838,
         "cms": 117304,
         "chords": 40916,
-        "attestations": 114246
+        "attestations": 116911
       },
       "mismatches": {},
       "source_file_sha": "eced69ae48cbc6da0056e5c08c44564fa35693ba10b58d173a6c29ee07c8ffcd",
@@ -60,8 +61,8 @@
       "term_ids": 253838,
       "cm_ids": 117304,
       "chord_ids": 40916,
-      "meta_ids": 0,
-      "attestations": 114246,
+      "meta_ids": 2658,
+      "attestations": 116911,
       "bad_cm_terms": [],
       "bad_cm_term_count": 0,
       "bad_chord_refs": [],
@@ -75,12 +76,12 @@
       "n_attest_mismatches": [],
       "n_attest_mismatch_count": 0,
       "duplicate_att_keys": 0,
-      "bad_file_sha": 72958,
+      "bad_file_sha": 75623,
       "unused_terms": [],
       "unused_term_count": 0,
       "unused_cms": [],
       "unused_cm_count": 0,
-      "attested_source_lines": 114246
+      "attested_source_lines": 116911
     },
     "vectors": {
       "ok": true,
@@ -134,9 +135,9 @@
           "tension_profile": 40916
         },
         "meta_chord": {
-          "total": 0,
-          "baseline_profile": 0,
-          "tension_profile": 0
+          "total": 2658,
+          "baseline_profile": 2658,
+          "tension_profile": 2658
         }
       },
       "base_shape_ok": true,

@@ -1,6 +1,6 @@
 # ModelMemory flat build report
 
-Generated: 2026-12-15T09:42:27.487922+00:00
+Generated: 2026-12-15T10:01:41.585786+00:00
 Database: `model_memory`
 Source: `/home/alex/Projects/bary-memory/candidates.jsonl`
 Source SHA-256: `eced69ae48cbc6da0056e5c08c44564fa35693ba10b58d173a6c29ee07c8ffcd`
@@ -20,7 +20,7 @@ Overall validation: **PASS**
 | `terms` | 253838 | 253838 |
 | `cms` | 117304 | 117304 |
 | `chords` | 40916 | 40916 |
-| `attestations` | 114246 | 114246 |
+| `attestations` | 116911 | 116911 |
 
 ## Stage timings
 
@@ -129,8 +129,8 @@ Rows for the current file: 33.
     "term_ids": 253838,
     "cm_ids": 117304,
     "chord_ids": 40916,
-    "meta_ids": 0,
-    "attestations": 114246,
+    "meta_ids": 2658,
+    "attestations": 116911,
     "bad_cm_terms": [],
     "bad_cm_term_count": 0,
     "bad_chord_refs": [],
@@ -144,12 +144,12 @@ Rows for the current file: 33.
     "n_attest_mismatches": [],
     "n_attest_mismatch_count": 0,
     "duplicate_att_keys": 0,
-    "bad_file_sha": 72958,
+    "bad_file_sha": 75623,
     "unused_terms": [],
     "unused_term_count": 0,
     "unused_cms": [],
     "unused_cm_count": 0,
-    "attested_source_lines": 114246
+    "attested_source_lines": 116911
   },
   "identity": {
     "ok": true,

@@ -582,6 +582,7 @@ def get_relation_view(nodes: Any, relation_id: str, *, expand_depth: int = 0, _s
     view: dict[str, Any] = {
         "id": doc["_id"],
         "node_type": node_type,
+        "composition": doc.get("composition"),
         "depth": int(doc.get("depth", 0)),
         "level": int(doc.get("level", 0)),
         "shape_id": doc.get("shape_id"),
